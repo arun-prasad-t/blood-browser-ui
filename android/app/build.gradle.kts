@@ -8,13 +8,13 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        // From before the browser was called Flitwing. A new id would install as a second app, without
+        // From before the browser was called Bloodkite. A new id would install as a second app, without
         // the tabs and bookmarks of the first.
         applicationId = "com.bloodui.browser"
         minSdk = 28
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.1.5"
+        versionCode = 6
+        versionName = "0.1.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

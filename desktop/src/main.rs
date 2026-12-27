@@ -1,4 +1,4 @@
-//! Flitwing for Linux, macOS and Windows.
+//! Bloodkite for Linux, macOS and Windows.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -21,7 +21,7 @@ use std::{
     path::PathBuf,
 };
 
-const NAME: &str = "Flitwing";
+const NAME: &str = "Bloodkite";
 
 struct Window {
     app: App,
@@ -89,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let folder = match smoke {
-        Some(_) => std::env::temp_dir().join(format!("flitwing-smoke-{}", std::process::id())),
+        Some(_) => std::env::temp_dir().join(format!("bloodkite-smoke-{}", std::process::id())),
         None => data_dir(),
     };
     let store = Store::open(folder)?;
@@ -106,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(NAME)
-            .with_app_id("flitwing")
+            .with_app_id("bloodkite")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?)
             .with_inner_size(vec2(1280.0, 800.0))
             .with_min_inner_size(vec2(640.0, 420.0)),
