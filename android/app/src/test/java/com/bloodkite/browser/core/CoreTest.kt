@@ -108,4 +108,29 @@ class CoreTest {
             store.suggest("tid", 5).map { it.url })
         assertTrue(store.suggest(" ", 5).isEmpty())
     }
+
+    @Test fun httpsReplacesHttpForPublicSites() {
+        assertEquals("https://example.com/a?b=http://c", Https.upgrade("http://example.com/a?b=http://c"))
+        assertEquals("https://example.com/", Https.upgrade("http://example.com:80/"))
+        assertEquals("https://example.com:8080/", Https.upgrade("http://example.com:8080/"))
+        assertEquals("https://example.com", Https.upgrade("HTTP://example.com"))
+        for (url in listOf("https://example.com/", "http://localhost:3000/", "http://192.168.1.1/", "http://[::1]/", "http://printer.local/", "about:blank", "")) {
+            assertNull(url, Https.upgrade(url))
+        }
+    }
+
+    @Test fun newSettingsAndClosedTabsSurviveARestart() {
+        val store = Store(folder.root)
+        store.settings = store.settings.copy(httpsOnly = true, clearOnQuit = true, readerPercent = 140)
+        val closed = listOf(SavedTab("https://a.example/", "A", Engine.Fast, 5), SavedTab("https://b.example/", "B", null, 4))
+        store.saveClosed(closed)
+        store.flush()
+        val again = Store(folder.root)
+        assertEquals(store.settings, again.settings)
+        assertEquals(closed, again.loadClosed())
+        again.settings = again.settings.copy(keepHistory = false)
+        again.saveClosed(closed)
+        again.flush()
+        assertTrue(Store(folder.root).loadClosed().isEmpty())
+    }
 }

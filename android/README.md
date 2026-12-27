@@ -8,6 +8,7 @@ A browser with two engines. **Full mode** is Android's own WebView. **Fast mode*
 | `app/src/main/java/.../core` | Address rules, engine choice, blocklist and storage. Same rules as `crates/core` |
 | `app/src/main/java/.../blood` | Starts the engine and talks to it; the filtering proxy it reaches the network through |
 | `app/src/main/java/.../page` | One page in either engine, behind one interface |
+| `app/src/main/java/.../reader` | Reader view and its voice. `assets/reader/Readability.js` is Mozilla's, unchanged |
 | `app/src/main/java/.../ui`, `MainActivity`, `Tabs` | The screens |
 | `engine` | Builds Blood for 64-bit Arm Android |
 
