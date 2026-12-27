@@ -80,8 +80,8 @@ class Speaker(context: Context, private val passages: List<String>, private val 
             main.post {
                 when {
                     voice !== made -> Unit
-                    status != TextToSpeech.SUCCESS -> fail("This phone has no voice to read with. Install one, such as Speech Services by Google.")
-                    !speaks(made) -> fail("This phone has no voice for ${Locale.forLanguageTag(lang).displayLanguage}. You can add one in the phone’s text-to-speech settings.")
+                    status != TextToSpeech.SUCCESS -> fail("No voice on this phone. Install Speech Services by Google.")
+                    !speaks(made) -> fail("No voice for ${Locale.forLanguageTag(lang).displayLanguage} on this phone. Add one in text-to-speech settings.")
                     else -> {
                         made.setAudioAttributes(sound)
                         made.setOnUtteranceProgressListener(Progress())

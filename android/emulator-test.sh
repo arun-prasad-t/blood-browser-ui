@@ -5,6 +5,9 @@ set -uo pipefail
 apks=$1 out=$2
 mkdir -p "$out"
 adb logcat -c
+# A name for the phone itself, for the test of HTTPS-only mode, which leaves numeric addresses alone. The web view
+# reads this file on test phones only.
+adb shell "echo '_ --host-resolver-rules=\"MAP insecure.test 127.0.0.1\"' >/data/local/tmp/webview-command-line"
 adb shell mkdir -p /data/local/tmp/shots
 adb install -r -g "$(find "$apks" -name app-debug.apk)" || exit 1
 adb install -r -g "$(find "$apks" -name app-debug-androidTest.apk)" || exit 1

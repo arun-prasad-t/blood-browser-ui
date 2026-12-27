@@ -54,6 +54,7 @@ class BrowserTest {
         "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
         "/two" to "<title>Page two</title><h1>Second page</h1>",
         "/nap" to "<title>Nap page</title><h1>Good morning</h1>",
+        "/kept" to "<title>Kept page</title><h1>Still here</h1>",
         "/ads" to "<title>Page with ads</title><h1>News</h1><script>addEventListener('load',()=>fetch('/loaded'))</script><script src='http://ADS/ad.js'></script>",
         "/files" to "<title>Files page</title><a href='/notes.bin' style='font-size:40px'>Get notes</a>",
         "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
@@ -382,6 +383,7 @@ class BrowserTest {
         readerOpens("reader")
         // Not every test phone has a voice. Without one the app must say so and carry on.
         find(By.desc("Read aloud")).click()
+        if (context.packageManager.queryIntentServices(Intent("android.intent.action.TTS_SERVICE"), 0).isNotEmpty()) find(By.desc("Pause"))
         Thread.sleep(3000)
         picture("reader-aloud")
         // Turning the phone builds the screen again.
@@ -406,24 +408,24 @@ class BrowserTest {
     }
 
     @Test fun p_closedTabsComeBack() {
-        open("/nap")
-        page("Nap page")
+        open("/kept")
+        page("Kept page")
         open("/two")
         page("Page two")
         find(tabsButton).click()
-        find(By.desc("Close Nap page")).click()
+        find(By.desc("Close Kept page")).click()
         find(By.text("Undo"))
         picture("undo")
         find(By.text("Undo")).click()
-        find(By.desc("Close Nap page")).click()
-        assertTrue("The tab is still listed", device.wait(Until.gone(By.desc("Close Nap page")), 5000))
+        find(By.desc("Close Kept page")).click()
+        assertTrue("The tab is still listed", device.wait(Until.gone(By.desc("Close Kept page")), 5000))
         // The list can be longer than the screen after the other tests.
         repeat(6) { if (!device.hasObject(By.text("Recently closed"))) device.swipe(device.displayWidth / 2, device.displayHeight * 6 / 10, device.displayWidth / 2, device.displayHeight / 5, 20) }
         find(By.text("Recently closed")).click()
-        find(By.text("Nap page"))
+        find(By.text("Kept page"))
         picture("closed")
-        find(By.text("Nap page")).click()
-        page("Nap page")
+        find(By.text("Kept page")).click()
+        page("Kept page")
     }
 
     @Test fun q_swipingTheBarChangesTabs() {
@@ -439,11 +441,10 @@ class BrowserTest {
     }
 
     @Test fun r_httpsOnlyAsksBeforeOpeningAnInsecureSite() {
-        // This phone's other name for itself, which isn't one that HTTPS-only mode leaves alone.
-        assumeTrue("This phone doesn't know ip6-localhost", runCatching { java.net.InetAddress.getByName("ip6-localhost") }.isSuccess)
+        // emulator-test.sh teaches the web view this name.
         app.store.settings = app.store.settings.copy(httpsOnly = true)
         try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://ip6-localhost:${server.localPort}/one")).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://insecure.test:${server.localPort}/one")).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             find(By.text(java.util.regex.Pattern.compile(".* has no secure version")), 30)
             picture("https-only")
             assertTrue("The page was asked for without https", "/one" !in requests)
