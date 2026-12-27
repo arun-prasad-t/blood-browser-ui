@@ -13,6 +13,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
@@ -145,13 +146,18 @@ class BrowserTest {
         return found
     }
 
-    /** Waits for a page by its title. The app is asked, because newer web views don't tell theirs to tests. */
+    /** Waits for the page on top by its title. The app is asked, because newer web views don't tell theirs to tests. */
     private fun page(title: String) = page(title.toPattern(java.util.regex.Pattern.LITERAL))
     private fun page(title: java.util.regex.Pattern) = until("The page $title is open") {
+        fun webViews(view: View): List<WebView> = when {
+            view is WebView -> listOf(view)
+            view is ViewGroup -> (0 until view.childCount).flatMap { webViews(view.getChildAt(it)) }
+            else -> emptyList()
+        }
         device.hasObject(By.clazz("android.webkit.WebView")) && onMain {
-            val screen = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().firstOrNull()
-            val view = (screen?.tabs?.selected?.page as? FullPage)?.view
-            view != null && view.isShown && title.matcher(view.title.orEmpty()).matches()
+            val screen = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).firstOrNull()
+            val top = screen?.let { webViews(it.window.decorView).lastOrNull { v -> v.isShown && v.getGlobalVisibleRect(android.graphics.Rect()) } }
+            top != null && title.matcher(top.title.orEmpty()).matches()
         }
     }
 
