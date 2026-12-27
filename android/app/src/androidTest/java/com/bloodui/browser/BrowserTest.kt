@@ -289,8 +289,8 @@ class BrowserTest {
             app.store.settings = app.store.settings.copy(blockAds = block)
             asked.clear()
             open("/ads?$block")
-            until("The page loaded") { "/loaded" in asked }
-            assertEquals("The ad was asked for", !block, "/ad.js" in asked)
+            until("The page loaded") { asked.containsKey("/loaded") }
+            assertEquals("The ad was asked for", !block, asked.containsKey("/ad.js"))
         }
         app.store.forgetEngine("127.0.0.1")
     }
@@ -311,7 +311,7 @@ class BrowserTest {
         device.click(box.left + (60 * dp).toInt(), box.top + (30 * dp).toInt())
         find(By.text("Download notes.bin?"))
         find(By.text("Download")).click()
-        until("The file was asked for") { "/notes.bin" in asked }
+        until("The file was asked for") { asked.containsKey("/notes.bin") }
         menu("Downloads")
         find(By.text(java.util.regex.Pattern.compile("5(\\.00)? B · .*")))
         picture("downloads")
