@@ -7,12 +7,14 @@ mod fast;
 mod full;
 mod memory;
 mod shortcuts;
+mod smoke;
 mod tab;
 mod theme;
 mod ui;
 
 use app::App;
 use browser_core::Store;
+use smoke::Smoke;
 use eframe::egui::{self, vec2, ViewportBuilder};
 use std::{
     fs::{self, File, TryLockError},
@@ -21,30 +23,36 @@ use std::{
 
 const NAME: &str = "Light Browser";
 
-struct Window(App);
+struct Window {
+    app: App,
+    smoke: Option<Smoke>,
+}
 
 impl eframe::App for Window {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.0.logic(ctx);
+        self.app.logic(ctx);
+        if let Some(smoke) = &mut self.smoke {
+            smoke.step(&mut self.app, ctx);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.0.draw(ui);
-        self.0.settle(ui.ctx(), frame);
+        self.app.draw(ui);
+        self.app.settle(ui.ctx(), frame);
     }
 
     #[cfg(not(windows))]
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.0.quit();
+        self.app.quit();
     }
 
     #[cfg(windows)]
     fn on_exit(&mut self) {
-        self.0.quit();
+        self.app.quit();
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        self.0.colors.frame.to_normalized_gamma_f32()
+        self.app.colors.frame.to_normalized_gamma_f32()
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -72,8 +80,18 @@ fn data_dir() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let addresses: Vec<String> = std::env::args().skip(1).collect();
-    let store = Store::open(data_dir())?;
+    let mut addresses: Vec<String> = std::env::args().skip(1).collect();
+    let smoke = if addresses.first().is_some_and(|a| a == "--smoke") {
+        addresses.clear();
+        Some(Smoke::new()?)
+    } else {
+        None
+    };
+    let folder = match smoke {
+        Some(_) => std::env::temp_dir().join(format!("light-browser-smoke-{}", std::process::id())),
+        None => data_dir(),
+    };
+    let store = Store::open(folder)?;
     let lock = File::create(store.dir().join("lock"))?;
     if let Err(TryLockError::WouldBlock) = lock.try_lock() {
         // Already running. That window picks this file up.
@@ -85,14 +103,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&downloads)?;
 
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default().with_title(NAME).with_app_id("light-browser").with_inner_size(vec2(1280.0, 800.0)).with_min_inner_size(vec2(640.0, 420.0)),
+        viewport: ViewportBuilder::default()
+            .with_title(NAME)
+            .with_app_id("light-browser")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?)
+            .with_inner_size(vec2(1280.0, 800.0))
+            .with_min_inner_size(vec2(640.0, 420.0)),
         #[cfg(not(windows))]
         renderer: eframe::Renderer::Glow,
         #[cfg(windows)]
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    let create: eframe::AppCreator = Box::new(move |cc| Ok(Box::new(Window(App::new(&cc.egui_ctx, store, downloads, addresses)))));
+    let create: eframe::AppCreator = Box::new(move |cc| Ok(Box::new(Window { app: App::new(&cc.egui_ctx, store, downloads, addresses), smoke })));
     run(options, create)?;
     drop(lock);
     Ok(())

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Light Browser
+Comment=A light web browser
+Exec=light-browser %U
+Icon=light-browser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=light-browser

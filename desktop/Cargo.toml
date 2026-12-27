@@ -3,6 +3,7 @@ name = "desktop"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+description = "Light Browser"
 
 [[bin]]
 name = "light-browser"
@@ -31,3 +32,6 @@ x11-dl = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.22", default-features = false }
+
+[build-dependencies]
+winresource = "0.1"
