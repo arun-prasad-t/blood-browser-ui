@@ -1,16 +1,16 @@
 // Makes the `browser` object for one add-on in one frame. `config` says who and where, and
-// `send` hands text to the app and gives back a promise for its answer.
+// `send` hands text and the add-on to the app, and gives back a promise for the answer.
 (config, send) => {
   const { manifest, base, kind } = config;
   const content = kind === 'content';
   const self = globalThis;
-  const me = Array.from(crypto.getRandomValues(new Uint32Array(3)), (n) => n.toString(36)).join('');
   // Kept, since scripts may replace them later.
   const { JSON, Promise, Set, Map, Array, Object, Error, setTimeout } = self;
+  const me = Array.from(crypto.getRandomValues(new Uint32Array(3)), (n) => n.toString(36)).join('');
   const realFetch = self.fetch?.bind(self);
 
   const call = async (method, ...args) => {
-    const answer = JSON.parse(await send(JSON.stringify({ e: me, m: method, a: args })));
+    const answer = JSON.parse(await send(JSON.stringify({ e: me, m: method, a: args }), config.uuid));
     if ('x' in answer) throw new Error(answer.x);
     return answer.v;
   };

@@ -29,6 +29,18 @@ impl Blocklist {
         }
     }
 
+    /// The same in the form that WebKit compiles, for WebKitGTK and macOS.
+    pub fn webkit_rules(&self) -> String {
+        let mut hosts: Vec<_> = self.hosts.iter().collect();
+        hosts.sort();
+        let rule = |h: &&&str| {
+            let host = h.replace('.', "\\\\.");
+            // A page the person opens on purpose still loads: only what other sites pull in is blocked.
+            format!(r#"{{"trigger":{{"url-filter":"^https?://([^/]+\\.)?{host}[:/]","load-type":["third-party"]}},"action":{{"type":"block"}}}}"#)
+        };
+        format!("[{}]", hosts.iter().map(rule).collect::<Vec<_>>().join(","))
+    }
+
     /// Patterns for engines that take wildcard URL lists.
     pub fn url_patterns(&self) -> Vec<String> {
         let mut patterns: Vec<_> =
@@ -41,6 +53,13 @@ impl Blocklist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webkit_rules_are_json_with_escaped_dots() {
+        let rules: serde_json::Value = serde_json::from_str(&Blocklist::default().webkit_rules()).unwrap();
+        let filters: Vec<_> = rules.as_array().unwrap().iter().map(|r| r["trigger"]["url-filter"].as_str().unwrap()).collect();
+        assert!(filters.contains(&r"^https?://([^/]+\.)?doubleclick\.net[:/]"));
+    }
 
     #[test]
     fn blocks_hosts_and_subdomains_only() {

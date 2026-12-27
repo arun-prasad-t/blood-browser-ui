@@ -1,6 +1,10 @@
 //! Pages in full mode: a view of the system's own web engine, placed over our window.
 
-use crate::shortcuts;
+use crate::{
+    addons::{Addons, ORIGIN},
+    bridge::{self, Blocker},
+    shortcuts,
+};
 use blood_engine::{free_path, safe_name};
 use eframe::egui;
 use std::{
@@ -71,6 +75,10 @@ pub struct Setup<'a> {
     pub bounds: Rect,
     pub scroll: f64,
     pub downloads: &'a Path,
+    pub addons: &'a Addons,
+    /// The add-on whose own page this is.
+    pub own: Option<String>,
+    pub blocker: Option<&'a Blocker>,
 }
 
 pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Events, setup: Setup) -> wry::Result<WebView> {
@@ -93,10 +101,28 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
     let message = events.clone();
     let started = events.clone();
     let done = events.clone();
+    // On Linux a scheme belongs to the context, and each private view has a new one.
+    let scheme_known = cfg!(target_os = "linux") && !private && context.is_custom_protocol_registered(extensions::SCHEME);
+    let id = setup.own.as_ref().map_or("tab".to_string(), |addon| format!("page {addon}"));
+    let mut builder = if cfg!(target_os = "linux") && private { WebViewBuilder::new() } else { WebViewBuilder::new_with_web_context(context) };
+    if !scheme_known {
+        builder = setup.addons.serve(builder);
+    }
+    if let Some(addon) = &setup.own {
+        // This view gives its page the add-on's rights, so nothing else may load in it.
+        let (base, events) = (format!("{ORIGIN}{addon}/"), events.clone());
+        builder = builder.with_navigation_handler(move |url| {
+            let own = url.starts_with(&base) || url == "about:blank";
+            if !own && url.starts_with("http") {
+                events.send(FullEvent::NewTab { tab, url });
+            }
+            own
+        });
+    }
     #[allow(unused_mut)]
-    let mut builder = WebViewBuilder::new_with_web_context(context)
+    let mut builder = builder
+        .with_id(&id)
         .with_bounds(setup.bounds)
-        .with_url(setup.url)
         .with_incognito(private)
         .with_clipboard(true)
         .with_accept_first_mouse(true)
@@ -154,7 +180,12 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15",
         );
     }
-    builder.build_as_child(window)
+    let view = builder.build_as_child(window)?;
+    if let Some(blocker) = setup.blocker {
+        bridge::block(&view, blocker);
+    }
+    setup.addons.plan(tab, setup.own, private).start(&view, setup.url);
+    Ok(view)
 }
 
 /// Selects a match in the page. The count comes back as [`FullEvent::Found`].

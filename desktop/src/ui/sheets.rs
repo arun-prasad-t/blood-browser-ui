@@ -23,6 +23,7 @@ impl App {
                         Sheet::History => "History".into(),
                         Sheet::Downloads => "Downloads".into(),
                         Sheet::Settings => "Settings".into(),
+                        Sheet::Addons => "Extensions".into(),
                     };
                     ui.label(RichText::new(title).font(bold(34.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -37,6 +38,7 @@ impl App {
                     Sheet::History => self.draw_history(ui),
                     Sheet::Downloads => self.draw_downloads(ui),
                     Sheet::Settings => self.draw_settings(ui),
+                    Sheet::Addons => self.draw_addons(ui),
                 }
             });
         });
@@ -337,6 +339,10 @@ impl App {
         setting(ui, &c, "Clear history", "Removes every page from history and suggestions.", |ui| ask[0] = button(ui, "Clear", false, &c).clicked());
         setting(ui, &c, "Clear cookies and site data", "Signs you out of sites, in both modes.", |ui| ask[1] = button(ui, "Clear cookies", false, &c).clicked());
 
+        setting(ui, &c, "Block ads and trackers", "In both modes. Open pages follow when they reload.", |ui| {
+            toggle(ui, &mut self.store.settings.block_ads, "Block ads and trackers", &c);
+        });
+
         heading(ui, "Fast and full mode");
         let available = self.program.is_some();
         let s = &mut self.store.settings;
@@ -354,7 +360,6 @@ impl App {
                 toggle(ui, &mut on, "Open new sites in fast mode", &c);
                 s.default_engine = if on { EngineKind::Fast } else { EngineKind::Full };
             });
-            setting(ui, &c, "Block ads and trackers", "Works in fast mode only for now.", |ui| toggle(ui, &mut s.block_ads, "Block ads and trackers", &c));
             let sites: Vec<_> = self.store.sites().iter().map(|(s, e)| (s.clone(), *e)).collect();
             for (site, engine) in sites {
                 let mode = if engine == EngineKind::Fast { "Always opens in fast mode" } else { "Always opens in full mode" };
@@ -389,7 +394,7 @@ impl App {
         }
         if self.store.settings != before {
             let restart = self.store.settings.block_ads != before.block_ads;
-            self.todo.push(if restart { Do::RestartFast } else { Do::SaveSettings });
+            self.todo.push(if restart { Do::ChangeBlocking } else { Do::SaveSettings });
         }
     }
 }
@@ -400,33 +405,33 @@ fn ink_on(fill: Color32, c: &Palette) -> Color32 {
     if (light(a) - light(fill)).abs() > (light(b) - light(fill)).abs() { a } else { b }
 }
 
-fn heading(ui: &mut Ui, text: &str) {
+pub(super) fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(24.0);
     ui.label(RichText::new(text).font(bold(17.0)));
     ui.add_space(4.0);
 }
 
-fn empty(ui: &mut Ui, text: &str, c: &Palette) {
+pub(super) fn empty(ui: &mut Ui, text: &str, c: &Palette) {
     ui.add_space(12.0);
     ui.label(RichText::new(text).size(16.0).color(c.quiet));
 }
 
 /// Space for a list row, with a line above it.
-fn row(ui: &mut Ui, c: &Palette, height: f32) -> Rect {
+pub(super) fn row(ui: &mut Ui, c: &Palette, height: f32) -> Rect {
     ui.spacing_mut().item_spacing.y = 0.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.line));
     rect
 }
 
-fn setting(ui: &mut Ui, c: &Palette, name: &str, more: &str, control: impl FnOnce(&mut Ui)) {
+pub(super) fn setting(ui: &mut Ui, c: &Palette, name: &str, more: &str, control: impl FnOnce(&mut Ui)) {
     let row = row(ui, c, 64.0);
     line(ui.painter(), pos2(row.left(), row.top() + 22.0), row.width() - 300.0, name, FontId::proportional(16.0), c.text);
     line(ui.painter(), pos2(row.left(), row.top() + 44.0), row.width() - 230.0, more, FontId::proportional(14.0), c.quiet);
     ui.scope_builder(egui::UiBuilder::new().id_salt(name).max_rect(row).layout(Layout::right_to_left(Align::Center)), control);
 }
 
-fn toggle(ui: &mut Ui, on: &mut bool, name: &str, c: &Palette) {
+pub(super) fn toggle(ui: &mut Ui, on: &mut bool, name: &str, c: &Palette) {
     let (rect, response) = ui.allocate_exact_size(vec2(52.0, 30.0), Sense::click());
     if response.clicked() {
         *on = !*on;

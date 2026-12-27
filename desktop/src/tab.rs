@@ -10,7 +10,8 @@ use wry::WebView;
 /// The live page. A tab without one is asleep and costs almost nothing.
 pub enum View {
     None,
-    Full { view: WebView, shown: bool, bounds: wry::Rect },
+    /// `scripts_age` tells whether the view has the add-ons' current scripts.
+    Full { view: WebView, shown: bool, bounds: wry::Rect, own: Option<String>, scripts_age: u64 },
     Fast { page: PageId, visible: bool, size: (u32, u32, f64) },
 }
 

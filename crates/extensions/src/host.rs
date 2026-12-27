@@ -5,6 +5,7 @@ use crate::{
     pattern::{is_pattern, Patterns},
     scripts::{self, Script},
 };
+use base64::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
@@ -177,7 +178,6 @@ struct Endpoint {
     kind: Kind,
     tab: Option<u64>,
     url: String,
-    top: bool,
     frame: u64,
     queue: Vec<Value>,
     poll: Option<u64>,
@@ -880,7 +880,9 @@ impl Host {
         let e = self.ends.get(end);
         let url = e.map_or("", |e| e.url.as_str());
         let mut sender = json!({ "id": a.saved.id, "url": url, "envType": if kind == Kind::Content { "content_child" } else { "addon_child" } });
-        if let Ok(u) = url::Url::parse(url) {
+        if url.starts_with(&self.base(a)) {
+            sender["origin"] = self.base(a).into();
+        } else if let Ok(u) = url::Url::parse(url) {
             sender["origin"] = u.origin().ascii_serialization().into();
         }
         if let Some(t) = tab.and_then(|t| self.tabs.iter().find(|x| x.id == t)) {
@@ -1169,7 +1171,7 @@ impl Host {
                 }
                 let frame = if top { 0 } else { self.number() };
                 let url = arg(0).as_str().unwrap_or("").to_string();
-                let e = self.ends.entry(end.into()).or_insert(Endpoint { addon: uuid, kind, tab, url: String::new(), top, frame, queue: Vec::new(), poll: None });
+                let e = self.ends.entry(end.into()).or_insert(Endpoint { addon: uuid, kind, tab, url: String::new(), frame, queue: Vec::new(), poll: None });
                 e.url = url;
                 return null();
             }
@@ -1259,7 +1261,7 @@ impl Host {
                 if found.status != 200 {
                     return Err("NetworkError when attempting to fetch resource.".into());
                 }
-                return Ok(json!({ "type": found.mime, "body": base64(&found.body) }).into());
+                return Ok(json!({ "type": found.mime, "body": BASE64_STANDARD.encode(&found.body) }).into());
             }
             "executed" => {
                 let id = arg(0).as_u64().unwrap_or(0);
@@ -1900,37 +1902,15 @@ fn decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub(crate) fn base64(bytes: &[u8]) -> String {
-    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { LETTERS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Write};
 
     struct Rig {
         host: Host,
         replies: HashMap<u64, Value>,
         others: Vec<Action>,
         next: u64,
-    }
-
-    fn zip(files: &[(&str, &str)]) -> Vec<u8> {
-        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, text) in files {
-            z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(text.as_bytes()).unwrap();
-        }
-        z.finish().unwrap().into_inner()
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -1953,7 +1933,7 @@ mod tests {
         fn new(name: &str) -> (Self, String) {
             let mut host = Host::open(dir(name), platform()).unwrap();
             let files = [("manifest.json", MANIFEST), ("b.js", ""), ("c.js", "hi"), ("p.html", "<!doctype html><html><head><title>x"), ("open/a.txt", "a")];
-            let offer = host.offer(&zip(&files), false).unwrap();
+            let offer = host.offer(&package::pack(&files), false).unwrap();
             assert_eq!(offer.can, ["Read and change everything on site.test"]);
             host.accept(offer).unwrap();
             let uuid = host.list()[0].uuid.clone();
@@ -2085,7 +2065,7 @@ mod tests {
         let poll = r.call(&u, Kind::Content, Some(1), "c", "poll", json!([]));
         r.call(&u, Kind::Background, None, "bg", "storage.set", json!(["local", { "a": 1 }]));
         assert_eq!(r.replies[&poll]["v"][0]["args"], json!([{ "a": { "newValue": 1 } }, "local"]));
-        let offer = r.host.offer(&zip(&[("manifest.json", &MANIFEST.replace("\"1\"", "\"2\""))]), false).unwrap();
+        let offer = r.host.offer(&package::pack(&[("manifest.json", &MANIFEST.replace("\"1\"", "\"2\""))]), false).unwrap();
         assert!(offer.updates && !offer.wants_more);
         r.host.accept(offer).unwrap();
         let folder = r.host.dir.clone();
@@ -2098,8 +2078,4 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
 
-    #[test]
-    fn base64_matches_the_standard() {
-        assert_eq!(["", "f", "fo", "foo", "foob"].map(|t| base64(t.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
-    }
 }

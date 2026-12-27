@@ -2,9 +2,12 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod addons;
 mod app;
+mod bridge;
 mod fast;
 mod full;
+mod http;
 mod memory;
 mod shortcuts;
 mod smoke;
@@ -116,7 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    let create: eframe::AppCreator = Box::new(move |cc| Ok(Box::new(Window { app: App::new(&cc.egui_ctx, store, downloads, addresses), smoke })));
+    let create: eframe::AppCreator = Box::new(move |cc| Ok(Box::new(Window { app: App::new(&cc.egui_ctx, store, downloads, addresses)?, smoke })));
     run(options, create)?;
     drop(lock);
     Ok(())

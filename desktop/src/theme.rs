@@ -141,7 +141,7 @@ pub mod icon {
         plus = "plus", close = "x", settings = "settings", moon = "moon", search = "search", more = "ellipsis-vertical",
         history = "history", play = "circle-play", rail = "panel-left", bookmark = "bookmark", bookmarked = "bookmark-filled",
         download = "download", private = "hat-glasses", globe = "globe", gauge = "gauge", tabs = "layers",
-        info = "info",
+        info = "info", addon = "puzzle", reader = "book-open",
     }
 }
 

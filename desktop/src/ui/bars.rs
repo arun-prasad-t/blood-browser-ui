@@ -167,10 +167,13 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if icon_button(ui, icon::more(), 40.0, "Menu", c.text, true).clicked() {
                     self.menu = !self.menu;
+                    self.addon_menu = false;
+                    self.addons.close_popup();
                 }
                 if icon_button(ui, icon::download(), 40.0, "Downloads", c.text, true).clicked() {
                     self.todo.push(Do::Show(Sheet::Downloads));
                 }
+                self.draw_addon_buttons(ui);
                 let marked = page && self.store.is_bookmarked(&self.tab().url);
                 let (source, name) = if marked { (icon::bookmarked(), "Remove bookmark") } else { (icon::bookmark(), "Bookmark this page") };
                 if icon_button(ui, source, 40.0, name, if marked { c.accent } else { c.text }, page).clicked() {
@@ -399,6 +402,7 @@ impl App {
             (icon::bookmark(), "Bookmarks", "Shift+O", Action::Bookmarks, true),
             (icon::history(), "History", if cfg!(target_os = "macos") { "Y" } else { "H" }, Action::History, true),
             (icon::download(), "Downloads", if cfg!(target_os = "macos") { "Shift+J" } else { "J" }, Action::Downloads, true),
+            (icon::addon(), "Extensions", "Shift+A", Action::Addons, true),
             (icon::settings(), "Settings", ",", Action::Settings, true),
         ];
         for (source, name, keys, action, enabled) in rows {

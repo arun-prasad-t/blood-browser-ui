@@ -37,6 +37,17 @@ pub fn unpack(bytes: &[u8], to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Makes an add-on from texts, for tests.
+pub fn pack(files: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, text) in files {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default()).expect("in memory");
+        zip.write_all(text.as_bytes()).expect("in memory");
+    }
+    zip.finish().expect("in memory").into_inner()
+}
+
 fn without_crx_header(bytes: &[u8]) -> Result<&[u8], String> {
     if !bytes.starts_with(b"Cr24") {
         return Ok(bytes);
@@ -108,7 +119,6 @@ pub enum Background {
 pub struct Manifest {
     /// The manifest as the add-on gets to see it, with its texts translated.
     pub raw: Value,
-    pub version: u64,
     pub name: String,
     pub description: String,
     pub release: String,
@@ -174,7 +184,7 @@ impl Manifest {
         let csp = policy.as_str().or(policy["extension_pages"].as_str()).unwrap_or("script-src 'self' 'wasm-unsafe-eval'; object-src 'self'").into();
         let gecko = ["browser_specific_settings", "applications"].iter().find_map(|k| raw[*k]["gecko"]["id"].as_str());
         Ok(Self {
-            version,
+
             name,
             description: text_at(&raw["description"]),
             release: text_at(&raw["version"]),
@@ -364,16 +374,6 @@ pub fn missing(manifest: &Manifest) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    fn archive(files: &[(&str, &str)]) -> Vec<u8> {
-        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, text) in files {
-            z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(text.as_bytes()).unwrap();
-        }
-        z.finish().unwrap().into_inner()
-    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("extensions-package-{}-{name}", std::process::id()));
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn reads_a_translated_manifest_from_a_crx() {
-        let zip = archive(&[
+        let zip = pack(&[
             (
                 "manifest.json",
                 r#"{ "manifest_version": 2, // comment
@@ -414,10 +414,10 @@ mod tests {
         let dir = temp("bad");
         assert!(unpack(b"hello", &dir).is_err());
         assert!(unpack(b"Cr24\x03\0\0\0\xff\xff\xff\xff", &dir).is_err());
-        assert!(unpack(&archive(&[("../evil", "x")]), &dir).is_err());
+        assert!(unpack(&pack(&[("../evil", "x")]), &dir).is_err());
         assert!(!dir.parent().unwrap().join("evil").exists());
         let _ = fs::remove_dir_all(&dir);
-        unpack(&archive(&[("manifest.json", r#"{"manifest_version": 2, "name": "T", "version": "1", "theme": {}}"#)]), &dir).unwrap();
+        unpack(&pack(&[("manifest.json", r#"{"manifest_version": 2, "name": "T", "version": "1", "theme": {}}"#)]), &dir).unwrap();
         assert!(Manifest::read(&dir, "en").unwrap_err().contains("Themes"));
         fs::remove_dir_all(dir).unwrap();
     }

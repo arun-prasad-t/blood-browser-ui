@@ -1,5 +1,5 @@
 // Runs an add-on's scripts and styles in one frame, in a world that the page can't reach.
-// `$API` is api.js, `$SEND` depends on the engine, and `run` holds the add-on's own files.
+// The names with a dollar sign are filled in by scripts.rs.
 (() => {
   const config = $CONFIG;
   const entries = $ENTRIES;

@@ -11,6 +11,6 @@ mod pattern;
 mod scripts;
 
 pub use host::{Action, Host, Info, Kind, MenuItem, Offer, Platform, Resource, Tab, SCHEME};
-pub use package::{explain, Manifest};
+pub use package::pack;
 pub use pattern::Patterns;
 pub use scripts::Script;

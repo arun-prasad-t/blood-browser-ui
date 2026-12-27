@@ -15,12 +15,24 @@ use std::{
 
 const PAGE: &str = "<!doctype html><title>Loading</title><style>body{font:18px sans-serif;margin:40px}</style>\
     <h1>Smoke test</h1><p>One tide, two tides, and a third tide.</p><p id=a></p>\
-    <script>document.title='Smoke test';document.getElementById('a').textContent=navigator.userAgent</script>";
+    <script>document.title='Smoke test';window.fromPage=1;document.body.dataset.sees=typeof browser+typeof chrome;
+    if(top===window&&location.pathname==='/addon'){const f=document.createElement('iframe');f.src='/addon-frame';document.body.append(f)}document.getElementById('a').textContent=navigator.userAgent</script>";
+
+/// What the test add-on puts in the page's title when all of it works.
+const EXPECTED: &str = "Add-on works Smoke add-on install 20 data echo! 2 frame rgb(1, 2, 3) undefinedundefined undefined";
+
+fn addon() -> Vec<u8> {
+    macro_rules! files {
+        ($($name:literal),*) => { [$(($name, include_str!(concat!("../smoke-addon/", $name)))),*] };
+    }
+    extensions::pack(&files!("manifest.json", "background.js", "content.js", "content.css", "popup.html", "popup.css", "popup.js", "_locales/en/messages.json"))
+}
 
 pub struct Smoke {
     url: String,
     stage: Stage,
     since: Instant,
+    addon_done: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +40,10 @@ enum Stage {
     Start,
     Load(EngineKind),
     Find(EngineKind),
+    /// An add-on with a script in the page, a background page, and then its pop-up.
+    Adding,
+    Addon,
+    Popup,
     /// Time for a screenshot from outside.
     Hold(EngineKind),
 }
@@ -40,16 +56,18 @@ impl Smoke {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 std::thread::spawn(move || {
-                    let _ = stream.read(&mut [0; 4096]);
+                    let mut request = [0; 4096];
+                    let _ = stream.read(&mut request);
+                    let body = if request.starts_with(b"GET /data") { "data" } else { PAGE };
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
-                        PAGE.len()
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
                     );
                 });
             }
         });
-        Ok(Self { url, stage: Stage::Start, since: Instant::now() })
+        Ok(Self { url, stage: Stage::Start, since: Instant::now(), addon_done: false })
     }
 
     pub fn step(&mut self, app: &mut App, ctx: &egui::Context) {
@@ -80,6 +98,12 @@ impl Smoke {
                     all.pages.values().sum::<u64>() / mb,
                     all.full / mb
                 );
+                if engine == EngineKind::Full && !self.addon_done {
+                    app.close_find();
+                    app.addons.offer(&addon(), false, true);
+                    app.todo.push(Do::AnswerAddon(true));
+                    return Stage::Adding;
+                }
                 if engine == EngineKind::Full && app.fast_available() {
                     app.close_find();
                     app.todo.push(Do::Mode { engine: EngineKind::Fast, remember: false, notice: Notice::Changed { remembered: false } });
@@ -87,6 +111,21 @@ impl Smoke {
                 }
                 app.quit();
                 std::process::exit(0);
+            }),
+            Stage::Adding => (app.addons.scripts_age > 0).then(|| {
+                app.todo.push(Do::Go(format!("{}addon", self.url)));
+                Stage::Addon
+            }),
+            Stage::Addon => (tab.title == EXPECTED).then(|| {
+                let addon = &app.addons.list[0];
+                assert_eq!(addon.badge, "ok");
+                app.todo.push(Do::PressAddon(addon.uuid.clone()));
+                Stage::Popup
+            }),
+            Stage::Popup => (tab.title == "Popup works 300px").then(|| {
+                println!("Add-ons work");
+                self.addon_done = true;
+                Stage::Hold(EngineKind::Full)
             }),
         };
         if let Some(next) = next {
