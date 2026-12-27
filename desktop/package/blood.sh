@@ -16,7 +16,7 @@ mkdir -p "$2"
 cd "$2"
 curl -fsSL --retry 3 -o blood-browser.gz "$from/blood-browser-$1.gz"
 curl -fsSL --retry 3 -o BLOOD-NOTICES.txt "$from/NOTICES.txt"
-if command -v sha256sum >/dev/null; then check="sha256sum -c"; else check="shasum -a 256 -c"; fi
+if command -v shasum >/dev/null; then check="shasum -a 256 -c"; else check="sha256sum -c"; fi
 printf '%s  blood-browser.gz\n%s  BLOOD-NOTICES.txt\n' "$sum" "$notices" | $check
 gunzip -f blood-browser.gz
 chmod 755 blood-browser
