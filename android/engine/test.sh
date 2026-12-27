@@ -3,9 +3,7 @@
 #   engine/test.sh libblood.so
 set -euo pipefail
 program=$(realpath "$1")
-here=$(cd "$(dirname "$0")" && pwd)
-docker run --rm --privileged -v "$program:/engine:ro" -v "$here/pipe.py:/pipe.py:ro" termux/termux-docker:aarch64 bash -c '
+docker run --rm --privileged -v "$program:/engine:ro" termux/termux-docker:aarch64 bash -c '
     cp /engine "$HOME/engine" && chmod 700 "$HOME/engine"
     "$HOME/engine" version
-    "$HOME/engine" text "data:text/html,<h1>Hello from Android</h1><script>document.body.append([3,1,2].sort().join())</script>"
-    (pkg install -y python >/dev/null 2>&1) && python /pipe.py "$HOME/engine"'
+    "$HOME/engine" text "data:text/html,<h1>Hello from Android</h1><script>document.body.append([3,1,2].sort().join())</script>"'

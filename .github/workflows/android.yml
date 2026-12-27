@@ -141,15 +141,7 @@ jobs:
         run: |
           sudo apt-get update -q >/dev/null
           sudo apt-get install -yq adb >/dev/null
-          sudo modprobe binder_linux
-          docker run -itd --privileged --name android -p 5555:5555 redroid/redroid:${{ matrix.android }}.0.0-latest \
-            androidboot.redroid_gpu_mode=guest androidboot.redroid_width=1080 androidboot.redroid_height=2400 androidboot.redroid_dpi=420
-          for _ in $(seq 60); do
-            adb connect localhost:5555 >/dev/null
-            [ "$(adb shell getprop sys.boot_completed 2>/dev/null)" = 1 ] && break
-            sleep 2
-          done
-          adb shell 'dumpsys webviewupdate | grep Current'
+          bash android/start-android.sh ${{ matrix.android }}
       - run: bash android/emulator-test.sh apks shots
       - if: always()
         uses: actions/upload-artifact@v6
