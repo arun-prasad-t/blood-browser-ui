@@ -260,7 +260,7 @@ class FastPage(
             send("Input.dispatchMouseEvent", "type" to type, "x" to px, "y" to py, "button" to "left", "clickCount" to 1)
         }
         run(FOCUSED) { value ->
-            val field = (value as? String)?.let(::JSONObject)
+            val field = (value as? String)?.takeIf { it.isNotEmpty() }?.let(::JSONObject)
             when (field?.optString("kind")) {
                 "text" -> view.startEditing(field.optString("type"))
                 "select" -> choose(field)

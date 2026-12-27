@@ -1,7 +1,7 @@
 name: Android
 on:
   push:
-    paths: ["android/**", "!android/engine/on-device.sh", "!android/engine/probe.sh", "crates/core/data/**", ".github/workflows/android.yml"]
+    paths: ["android/**", "crates/core/data/**", ".github/workflows/android.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -91,7 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The newest and an older phone. Both images can translate Arm programs, which fast mode needs here.
+        # The newest and an older phone. Full mode only: these run on x86.
         api: [36, 31]
     steps:
       - uses: actions/checkout@v6
@@ -117,4 +117,41 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: emulator-${{ matrix.api }}
+          path: shots
+
+  # Android in a container on a real Arm processor, the only place where fast mode can run.
+  arm:
+    needs: app
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      ANDROID_SERIAL: localhost:5555
+    strategy:
+      fail-fast: false
+      matrix:
+        android: [9, 12, 14]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: test-apks
+          path: apks
+      - name: Start Android
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq adb >/dev/null
+          sudo modprobe binder_linux
+          docker run -itd --privileged --name android -p 5555:5555 redroid/redroid:${{ matrix.android }}.0.0-latest \
+            androidboot.redroid_gpu_mode=guest androidboot.redroid_width=1080 androidboot.redroid_height=2400 androidboot.redroid_dpi=420
+          for _ in $(seq 60); do
+            adb connect localhost:5555 >/dev/null
+            [ "$(adb shell getprop sys.boot_completed 2>/dev/null)" = 1 ] && break
+            sleep 2
+          done
+          adb shell 'dumpsys webviewupdate | grep Current'
+      - run: bash android/emulator-test.sh apks shots
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: arm-${{ matrix.android }}
           path: shots

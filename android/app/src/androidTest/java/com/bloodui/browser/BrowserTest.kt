@@ -40,6 +40,7 @@ class BrowserTest {
     private val pages = mapOf(
         "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
         "/two" to "<title>Page two</title><h1>Second page</h1>",
+        "/nap" to "<title>Nap page</title><h1>Good morning</h1>",
         "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
             <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
             <button onclick="this.textContent='Pressed';fetch('/pressed?yes')">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
@@ -163,16 +164,16 @@ class BrowserTest {
     }
 
     @Test fun e_tabsSleepAndWake() {
-        open("/one")
-        find(By.text("First page"))
+        open("/nap")
+        find(By.text("Good morning"))
         open("/two")
         find(By.text("Second page"))
         find(By.desc(java.util.regex.Pattern.compile("\\d+ tabs? open"))).click()
         find(By.text("Sleep others")).click()
         find(By.text("Asleep, using almost no memory"))
         picture("tabs")
-        find(By.text("Page one")).click()
-        find(By.text("First page"))
+        find(By.text("Nap page")).click()
+        find(By.text("Good morning"))
     }
 
     @Test fun f_privateTabsKeepNothing() {

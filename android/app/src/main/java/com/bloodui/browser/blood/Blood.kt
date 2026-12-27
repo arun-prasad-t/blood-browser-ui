@@ -40,8 +40,11 @@ class Blood(private val context: Context, private val blocks: (String) -> Boolea
     /** The whole engine is gone. Every fast page has to be opened again. */
     var onExit: () -> Unit = {}
 
-    /** The engine is built for 64-bit Arm only. Other phones, and emulators that can't translate Arm code, do without. */
-    val supported: Boolean by lazy { program.exists() && "arm64-v8a" in Build.SUPPORTED_64_BIT_ABIS }
+    /**
+     * The engine is built for 64-bit Arm only. Other phones do without, and so do x86 emulators and Chromebooks that
+     * translate Arm code: they get epoll_ctl wrong, so the engine never hears from the app.
+     */
+    val supported: Boolean by lazy { program.exists() && Build.SUPPORTED_ABIS.first() == "arm64-v8a" }
 
     val running get() = run != null
 
@@ -58,7 +61,6 @@ class Blood(private val context: Context, private val blocks: (String) -> Boolea
                     environment()["HOME"] = context.filesDir.path
                     environment()["XDG_CACHE_HOME"] = context.cacheDir.path
                     environment()["TMPDIR"] = context.cacheDir.path
-                    environment()["BLOOD_PROGRAM"] = program.path
                     environment()["FONTCONFIG_FILE"] = fontConfig().path
                 }.start()
         } catch (e: Exception) {
