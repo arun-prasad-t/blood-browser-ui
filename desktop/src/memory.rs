@@ -101,12 +101,26 @@ fn measure(system: &mut System, blood: u32) -> Sample {
     sample
 }
 
-/// Memory with shared parts divided among their users. Only Linux tells.
+/// Memory with shared parts divided among their users.
+#[cfg(target_os = "linux")]
 fn proportional(id: u32) -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
     let text = std::fs::read_to_string(format!("/proc/{id}/smaps_rollup")).ok()?;
     let line = text.lines().find(|l| l.starts_with("Pss:"))?;
     Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+
+/// What Activity Monitor shows. The usual count also holds files that macOS can drop at any time.
+#[cfg(target_os = "macos")]
+fn proportional(id: u32) -> Option<u64> {
+    // SAFETY: the struct is plain numbers, and the flavor names its type.
+    unsafe {
+        let mut usage: libc::rusage_info_v2 = std::mem::zeroed();
+        let done = libc::proc_pid_rusage(id as i32, libc::RUSAGE_INFO_V2, (&raw mut usage).cast());
+        (done == 0).then_some(usage.ri_phys_footprint)
+    }
+}
+
+#[cfg(windows)]
+fn proportional(_: u32) -> Option<u64> {
+    None
 }

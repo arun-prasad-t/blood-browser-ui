@@ -71,7 +71,15 @@ impl Smoke {
             }
             Stage::Find(engine) => (tab.find.total == 3).then_some(Stage::Hold(engine)),
             Stage::Hold(engine) => (self.since.elapsed() > Duration::from_secs(5)).then(|| {
-                println!("{engine:?} mode works, {} MB in all", app.sample.total() / 1_000_000);
+                let (all, mb) = (&app.sample, 1_000_000);
+                println!(
+                    "{engine:?} mode works, {} MB in all: window {}, Blood {}, its pages {}, system engine {}",
+                    all.total() / mb,
+                    all.app / mb,
+                    all.blood / mb,
+                    all.pages.values().sum::<u64>() / mb,
+                    all.full / mb
+                );
                 if engine == EngineKind::Full && app.fast_available() {
                     app.close_find();
                     app.todo.push(Do::Mode { engine: EngineKind::Fast, remember: false, notice: Notice::Changed { remembered: false } });

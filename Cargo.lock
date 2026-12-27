@@ -927,6 +927,7 @@ dependencies = [
  "egui_extras",
  "gdkx11",
  "gtk",
+ "libc",
  "muda",
  "serde_json",
  "sysinfo",
