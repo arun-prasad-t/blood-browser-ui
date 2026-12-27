@@ -34,6 +34,8 @@ pub struct Settings {
     pub block_ads: bool,
     /// Background tabs sleep after this many minutes; 0 turns it off.
     pub sleep_after_minutes: u32,
+    /// Past this much memory, the background tab used longest ago sleeps; 0 turns it off.
+    pub memory_limit_mb: u32,
     pub restore_tabs: bool,
     pub keep_history: bool,
 }
@@ -46,6 +48,7 @@ impl Default for Settings {
             default_engine: EngineKind::Full,
             block_ads: true,
             sleep_after_minutes: 10,
+            memory_limit_mb: 1000,
             restore_tabs: true,
             keep_history: true,
         }

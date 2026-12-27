@@ -7,7 +7,7 @@
 mod process;
 mod protocol;
 
-pub use protocol::{Engine, Options};
+pub use protocol::{free_path, safe_name, Engine, Options};
 
 pub type PageId = u64;
 

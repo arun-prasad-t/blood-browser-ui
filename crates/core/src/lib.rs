@@ -8,4 +8,4 @@ pub mod store;
 pub use address::{display_host, resolve, site_of, SearchEngine};
 pub use blocklist::Blocklist;
 pub use policy::{EngineKind, SwitchReason};
-pub use store::{Bookmark, Download, DownloadState, SavedTab, Settings, Store, Suggestion, Theme, Visit};
+pub use store::{now, Bookmark, Download, DownloadState, SavedTab, Settings, Store, Suggestion, Theme, Visit};

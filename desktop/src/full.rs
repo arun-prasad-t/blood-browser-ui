@@ -1,0 +1,177 @@
+//! Pages in full mode: a view of the system's own web engine, placed over our window.
+
+use crate::shortcuts;
+use blood_engine::{free_path, safe_name};
+use eframe::egui;
+use std::{
+    hash::{BuildHasher, RandomState},
+    path::{Path, PathBuf},
+    sync::mpsc::Sender,
+};
+use wry::{
+    dpi::{PhysicalPosition, PhysicalSize},
+    raw_window_handle::HasWindowHandle,
+    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+};
+
+pub type TabId = u64;
+
+pub enum FullEvent {
+    Loading { tab: TabId, on: bool },
+    Title { tab: TabId, title: String },
+    NewTab { tab: TabId, url: String },
+    Shortcut(shortcuts::Action),
+    Scrolled { tab: TabId, y: f64 },
+    Pressed,
+    /// The address changed without a load.
+    Moved { tab: TabId },
+    Typed { tab: TabId },
+    Playing { tab: TabId, on: bool },
+    Found { tab: TabId, current: u32, total: u32 },
+    DownloadStarted { url: String, path: PathBuf, private: bool },
+    DownloadDone { url: String, ok: bool },
+}
+
+#[derive(Clone)]
+pub struct Events {
+    pub sender: Sender<FullEvent>,
+    pub ctx: egui::Context,
+}
+
+impl Events {
+    fn send(&self, event: FullEvent) {
+        let _ = self.sender.send(event);
+        self.ctx.request_repaint();
+    }
+}
+
+const SCRIPT: &str = include_str!("full.js");
+
+/// A secret that page scripts can't see, so that they can't imitate our own messages.
+fn token() -> String {
+    (0..2).map(|_| format!("{:016x}", RandomState::new().hash_one(0))).collect()
+}
+
+/// `r` in device pixels.
+pub fn rect(r: egui::Rect, pixels_per_point: f32) -> Rect {
+    let r = r * pixels_per_point;
+    Rect {
+        position: PhysicalPosition::new(r.min.x.round() as i32, r.min.y.round() as i32).into(),
+        size: PhysicalSize::new(r.width().round().max(1.0) as u32, r.height().round().max(1.0) as u32).into(),
+    }
+}
+
+pub struct Setup<'a> {
+    pub tab: TabId,
+    pub url: &'a str,
+    pub private: bool,
+    pub bounds: Rect,
+    pub scroll: f64,
+    pub downloads: &'a Path,
+}
+
+pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Events, setup: Setup) -> wry::Result<WebView> {
+    let Setup { tab, private, .. } = setup;
+    let token = token();
+    let keys: Vec<_> = shortcuts::all().iter().map(shortcuts::Shortcut::page_name).collect();
+    let script = SCRIPT
+        .replace("$TOKEN", &serde_json::to_string(&token).expect("text"))
+        .replace("$KEYS", &serde_json::to_string(&keys).expect("text"))
+        .replace("$URL", &serde_json::to_string(setup.url).expect("text"))
+        .replace("$SCROLL", &format!("{:.0}", setup.scroll));
+    let folder = setup.downloads.to_path_buf();
+    let on = |make: fn(TabId, String) -> FullEvent| {
+        let events = events.clone();
+        move |text: String| events.send(make(tab, text))
+    };
+    let title = on(|tab, title| FullEvent::Title { tab, title });
+    let popup = events.clone();
+    let load = events.clone();
+    let message = events.clone();
+    let started = events.clone();
+    let done = events.clone();
+    #[allow(unused_mut)]
+    let mut builder = WebViewBuilder::new_with_web_context(context)
+        .with_bounds(setup.bounds)
+        .with_url(setup.url)
+        .with_incognito(private)
+        .with_clipboard(true)
+        .with_accept_first_mouse(true)
+        .with_back_forward_navigation_gestures(true)
+        .with_initialization_script_for_main_only(script, true)
+        .with_document_title_changed_handler(title)
+        .with_on_page_load_handler(move |event, _| load.send(FullEvent::Loading { tab, on: matches!(event, PageLoadEvent::Started) }))
+        .with_new_window_req_handler(move |url, features| {
+            // Small sign-in windows talk to the page that opened them, so they must stay real windows.
+            if features.size.is_some() {
+                return NewWindowResponse::Allow;
+            }
+            popup.send(FullEvent::NewTab { tab, url });
+            NewWindowResponse::Deny
+        })
+        .with_ipc_handler(move |request| {
+            let Some(rest) = request.body().strip_prefix(token.as_str()) else { return };
+            let mut parts = rest.splitn(2, ':');
+            let (kind, data) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            match kind {
+                "key" => {
+                    if let Some(action) = shortcuts::by_page_name(data) {
+                        message.send(FullEvent::Shortcut(action));
+                    }
+                }
+                "scroll" => {
+                    if let Ok(y) = data.parse() {
+                        message.send(FullEvent::Scrolled { tab, y });
+                    }
+                }
+                "press" => message.send(FullEvent::Pressed),
+                "moved" => message.send(FullEvent::Moved { tab }),
+                "typed" => message.send(FullEvent::Typed { tab }),
+                "playing" => message.send(FullEvent::Playing { tab, on: data == "1" }),
+                "found" => {
+                    if let Some((current, total)) = data.split_once('/') {
+                        let (current, total) = (current.parse().unwrap_or(0), total.parse().unwrap_or(0));
+                        message.send(FullEvent::Found { tab, current, total });
+                    }
+                }
+                _ => {}
+            }
+        })
+        .with_download_started_handler(move |url, path| {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            *path = free_path(&folder.join(safe_name(&name)));
+            started.send(FullEvent::DownloadStarted { url, path: path.clone(), private });
+            true
+        })
+        .with_download_completed_handler(move |url, _, ok| done.send(FullEvent::DownloadDone { url, ok }));
+    builder.build_as_child(window)
+}
+
+/// Selects a match in the page. The count comes back as [`FullEvent::Found`].
+pub fn find(view: &WebView, text: &str, backwards: bool, restart: bool) {
+    let text = serde_json::to_string(text).expect("text");
+    let _ = view.evaluate_script(&format!(
+        "dispatchEvent(new CustomEvent('light-browser-find', {{ detail: [{text}, {backwards}, {restart}] }}))"
+    ));
+}
+
+/// Moves the keyboard from the page to our own window.
+pub fn focus_window(window: &impl HasWindowHandle, view: &WebView) {
+    let _ = view.focus_parent();
+    // GTK only knows the page's own window, so X11 has to be told about ours.
+    #[cfg(target_os = "linux")]
+    if let Ok(wry::raw_window_handle::RawWindowHandle::Xlib(handle)) = window.window_handle().map(|h| h.as_raw()) {
+        use gtk::{gdk, glib::{object::Cast, translate::ToGlibPtr}};
+        use x11_dl::xlib::{CurrentTime, RevertToParent, Xlib};
+        let display = gdk::Display::default().and_then(|d| d.downcast::<gdkx11::X11Display>().ok());
+        if let (Some(display), Ok(xlib)) = (display, Xlib::open()) {
+            unsafe {
+                let raw = gdkx11::ffi::gdk_x11_display_get_xdisplay(display.to_glib_none().0);
+                (xlib.XSetInputFocus)(raw.cast(), handle.window, RevertToParent, CurrentTime);
+                (xlib.XFlush)(raw.cast());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
+}

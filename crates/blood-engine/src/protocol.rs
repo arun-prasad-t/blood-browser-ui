@@ -683,7 +683,7 @@ fn text(value: &Value) -> String {
 }
 
 /// A file name without folders, control characters or a leading dot.
-fn safe_name(name: &str) -> String {
+pub fn safe_name(name: &str) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let name: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"|?*"#.contains(*c)).take(200).collect();
     let name = name.trim_matches(['.', ' ']);
@@ -691,7 +691,7 @@ fn safe_name(name: &str) -> String {
 }
 
 /// `path`, or `name (1).ext` and so on if it is taken.
-fn free_path(path: &Path) -> PathBuf {
+pub fn free_path(path: &Path) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let extension = path.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
     let mut free = path.to_path_buf();

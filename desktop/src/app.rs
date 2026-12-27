@@ -1,0 +1,1229 @@
+//! The browser itself: tabs, navigation, modes, sleep. The `ui` modules draw it.
+
+use crate::{
+    fast::{self, Fast},
+    full::{self, Events, FullEvent, TabId},
+    memory::{Meter, Sample},
+    shortcuts::{self, Action},
+    tab::{Dialog, DropDown, Notice, Step, Tab, Trail, View},
+    theme::{self, Palette},
+};
+use blood_engine::{Event, Need, PageId};
+use browser_core::{now, resolve, site_of, Download, DownloadState, EngineKind, SavedTab, Store, Suggestion, SwitchReason, Theme};
+use eframe::egui::{self, ColorImage, Rect, TextureOptions, ViewportCommand};
+use std::{
+    path::PathBuf,
+    sync::{atomic::Ordering, mpsc},
+    time::{Duration, Instant},
+};
+use wry::WebContext;
+
+/// Lists and settings, shown in place of the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    Tabs,
+    Bookmarks,
+    History,
+    Downloads,
+    Settings,
+}
+
+/// What the person asked for while a frame was drawn. Runs after it.
+pub enum Do {
+    Shortcut(Action),
+    Select(TabId),
+    Close(TabId),
+    Sleep(TabId),
+    SleepOthers,
+    Go(String),
+    Open { url: String, private: bool, behind: bool },
+    Show(Sheet),
+    HideSheet,
+    /// Changes the mode of the current site, for good or only in this tab.
+    Mode { engine: EngineKind, remember: bool, notice: Notice },
+    /// Back to fast mode, forgetting what was remembered.
+    UndoMode,
+    Retry,
+    StopLoading,
+    RestartFast,
+    ClearHistory,
+    ClearSiteData,
+    SaveSettings,
+}
+
+#[derive(Default)]
+pub struct Address {
+    /// The text while the person types; `None` shows where the page is.
+    pub editing: Option<String>,
+    pub focus: bool,
+    /// Takes the keyboard but keeps the caret after the text, for typing that began elsewhere.
+    pub focus_at_end: bool,
+    pub choices: Vec<Choice>,
+    pub picked: Option<usize>,
+}
+
+pub enum Choice {
+    Tab(TabId, String),
+    Page(Suggestion),
+    Search(String),
+}
+
+pub struct App {
+    pub store: Store,
+    pub colors: Palette,
+    pub tabs: Vec<Tab>,
+    pub current: usize,
+    pub address: Address,
+    pub sheet: Option<Sheet>,
+    pub filter: String,
+    pub menu: bool,
+    pub rail: bool,
+    pub toast: Option<(String, Instant)>,
+    pub todo: Vec<Do>,
+    pub program: Option<PathBuf>,
+    pub fast: Option<Fast>,
+    pub sample: Sample,
+    /// Where the page goes, and how far the suggestions push it down.
+    pub area: Rect,
+    pub push: f32,
+    pub home_text: String,
+    downloads: PathBuf,
+    next_id: TabId,
+    closed: Vec<SavedTab>,
+    context: WebContext,
+    events: Events,
+    inbox: mpsc::Receiver<FullEvent>,
+    unknown_sites: (mpsc::Sender<(TabId, String)>, mpsc::Receiver<(TabId, String)>),
+    meter: Meter,
+    last_limit_sleep: Instant,
+    saved_at: Instant,
+    unsaved: bool,
+    /// Pages whose process isn't known yet, oldest first.
+    unmatched: Vec<PageId>,
+    clear_data: bool,
+    take_keyboard: bool,
+    window_title: String,
+    /// The file through which a second start of the app hands over an address.
+    pub hand_over: PathBuf,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, store: Store, downloads: PathBuf, open: Vec<String>) -> Self {
+        theme::install_fonts(ctx);
+        egui_extras::install_image_loaders(ctx);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let (sender, inbox) = mpsc::channel();
+        let hand_over = store.dir().join("open");
+        let (wake, file) = (ctx.clone(), hand_over.clone());
+        let meter = Meter::start(move |changed| {
+            if changed || file.exists() {
+                wake.request_repaint();
+            }
+        });
+        let mut app = Self {
+            colors: theme::LIGHT,
+            tabs: Vec::new(),
+            current: 0,
+            address: Address::default(),
+            sheet: None,
+            filter: String::new(),
+            menu: false,
+            rail: true,
+            toast: None,
+            todo: Vec::new(),
+            program: fast::program(),
+            fast: None,
+            sample: Sample::default(),
+            area: Rect::ZERO,
+            push: 0.0,
+            home_text: String::new(),
+            downloads,
+            next_id: 0,
+            closed: Vec::new(),
+            context: WebContext::new(Some(store.dir().join("full"))),
+            events: Events { sender, ctx: ctx.clone() },
+            inbox,
+            unknown_sites: mpsc::channel(),
+            meter,
+            last_limit_sleep: Instant::now(),
+            saved_at: Instant::now(),
+            unsaved: false,
+            unmatched: Vec::new(),
+            clear_data: false,
+            take_keyboard: false,
+            window_title: String::new(),
+            hand_over,
+            store,
+        };
+        if app.store.settings.restore_tabs {
+            let (saved, current) = app.store.load_tabs();
+            for tab in saved {
+                let id = app.id();
+                app.tabs.push(Tab::restored(id, tab));
+            }
+            app.current = current.min(app.tabs.len().saturating_sub(1));
+        }
+        for text in open {
+            app.open_text(&text);
+        }
+        if app.tabs.is_empty() {
+            app.new_tab(false);
+        }
+        app.pick_colors(ctx);
+        app
+    }
+
+    fn id(&mut self) -> TabId {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.current]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.current]
+    }
+
+    pub fn fast_available(&self) -> bool {
+        self.program.is_some()
+    }
+
+    fn index(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn by_page(&mut self, page: PageId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.page() == Some(page))
+    }
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    fn keep(&mut self, result: std::io::Result<()>) {
+        if let Err(e) = result {
+            self.say(format!("Couldn't save: {e}"));
+        }
+    }
+
+    // Tabs
+
+    pub fn new_tab(&mut self, private: bool) {
+        let id = self.id();
+        self.tabs.push(Tab::new(id, private));
+        self.select(self.tabs.len() - 1);
+        self.address.editing = None;
+    }
+
+    /// Opens an address given on the command line.
+    fn open_text(&mut self, text: &str) {
+        let file = std::path::Path::new(text);
+        let url = match file.canonicalize() {
+            Ok(path) if path.is_file() => Some(format!("file://{}", path.display())),
+            _ => resolve(text, self.store.settings.search),
+        };
+        if let Some(url) = url {
+            self.open(&url, false, false);
+        }
+    }
+
+    fn open(&mut self, url: &str, private: bool, behind: bool) {
+        let id = self.id();
+        self.tabs.push(Tab::new(id, private));
+        let new = self.tabs.len() - 1;
+        self.go(new, url);
+        if !behind {
+            self.select(new);
+        }
+    }
+
+    fn select(&mut self, index: usize) {
+        self.tab_mut().last_used = Instant::now();
+        self.current = index;
+        self.tab_mut().last_used = Instant::now();
+        self.sheet = None;
+        self.menu = false;
+        self.address = Address::default();
+        self.home_text.clear();
+        self.address.focus = self.tab().url.is_empty();
+        self.unsaved = true;
+    }
+
+    fn close(&mut self, index: usize) {
+        self.sleep(index);
+        let tab = self.tabs.remove(index);
+        if !tab.private && !tab.url.is_empty() {
+            self.closed.push(tab.saved());
+            if self.closed.len() > 25 {
+                self.closed.remove(0);
+            }
+        }
+        self.unsaved = true;
+        if self.tabs.is_empty() {
+            self.current = 0;
+            let id = self.id();
+            self.tabs.push(Tab::new(id, false));
+            self.address = Address { focus: true, ..Default::default() };
+        } else if index < self.current || self.current == self.tabs.len() {
+            self.current -= 1;
+            if index > self.current {
+                self.address = Address::default();
+            }
+        } else if index == self.current {
+            self.address = Address::default();
+        }
+        self.tab_mut().last_used = Instant::now();
+    }
+
+    /// Lets go of the live page. Its address and scroll position stay.
+    fn sleep(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
+        if let Some(page) = tab.page() {
+            if let Some(fast) = &self.fast {
+                fast.engine.close(page);
+            }
+            self.unmatched.retain(|p| *p != page);
+        }
+        let tab = &mut self.tabs[index];
+        tab.view = View::None;
+        tab.trail.fresh_view();
+        tab.loading = false;
+        tab.playing = false;
+        tab.typed = false;
+        tab.picture = None;
+        tab.process = None;
+        tab.link = None;
+        tab.dialog = None;
+        tab.drop_down = None;
+        tab.find = Default::default();
+        if !self.tabs.iter().any(|t| t.page().is_some()) {
+            self.stop_fast();
+        }
+    }
+
+    fn stop_fast(&mut self) {
+        self.fast = None;
+        self.unmatched.clear();
+        self.meter.blood.store(0, Ordering::Relaxed);
+    }
+
+    /// Bytes a tab uses, and whether that is an estimate.
+    pub fn memory_of(&self, tab: &Tab) -> Option<(u64, bool)> {
+        match &tab.view {
+            View::None => None,
+            View::Fast { .. } => self.sample.pages.get(&tab.process?).map(|b| (*b, false)),
+            View::Full { .. } => {
+                let count = self.tabs.iter().filter(|t| t.full().is_some()).count() as u64;
+                (self.sample.full > 0).then(|| (self.sample.full / count.max(1), true))
+            }
+        }
+    }
+
+    // Navigation
+
+    fn wanted_engine(&self, index: usize, url: &str) -> EngineKind {
+        if !self.fast_available() {
+            return EngineKind::Full;
+        }
+        match &self.tabs[index].only_here {
+            Some((site, engine)) if site_of(url).as_ref() == Some(site) => *engine,
+            _ => self.store.engine_for(url),
+        }
+    }
+
+    fn go(&mut self, index: usize, url: &str) {
+        let engine = self.wanted_engine(index, url);
+        self.tabs[index].trail.load(url);
+        self.load(index, url, engine);
+    }
+
+    fn load(&mut self, index: usize, url: &str, engine: EngineKind) {
+        if self.tabs[index].engine != engine {
+            self.sleep(index);
+        }
+        let tab = &mut self.tabs[index];
+        tab.engine = engine;
+        tab.url = url.into();
+        tab.title.clear();
+        tab.error = None;
+        tab.notice = None;
+        tab.scroll = 0.0;
+        tab.typed = false;
+        tab.blocked = 0;
+        tab.loading = true;
+        let id = tab.id;
+        match &tab.view {
+            View::Full { view, .. } => {
+                let _ = view.load_url(url);
+            }
+            View::Fast { page, .. } => {
+                if let Some(fast) = &self.fast {
+                    fast.engine.navigate(*page, url);
+                }
+            }
+            View::None => {}
+        }
+        if engine == EngineKind::Full {
+            self.check_site(id, url);
+        }
+        self.unsaved = true;
+    }
+
+    /// System engines disagree on what to show for a site that doesn't exist, some show nothing,
+    /// so the app looks the name up as well.
+    fn check_site(&self, id: TabId, url: &str) {
+        let Some(host) = url.split_once("://").filter(|(s, _)| s.starts_with("http")).and_then(|_| site_of(url)) else { return };
+        let (sender, ctx, url) = (self.unknown_sites.0.clone(), self.events.ctx.clone(), url.to_string());
+        std::thread::spawn(move || {
+            use std::net::ToSocketAddrs;
+            let host = host.trim_matches(['[', ']']).to_string();
+            let missing = |h: &str| (h, 443).to_socket_addrs().is_err();
+            if missing(&host) && missing(&format!("www.{host}")) {
+                let _ = sender.send((id, url));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn step(&mut self, by: i64) {
+        let index = self.current;
+        let tab = &mut self.tabs[index];
+        let live = tab.is_awake() && tab.error.is_none();
+        match tab.trail.step(by, live) {
+            Some(Step::Engine) => match &tab.view {
+                View::Full { view, .. } => {
+                    let _ = if by < 0 { view.go_back() } else { view.go_forward() };
+                }
+                View::Fast { page, .. } => {
+                    if let Some(fast) = &self.fast {
+                        fast.engine.go(*page, by);
+                    }
+                }
+                View::None => {}
+            },
+            Some(Step::Load(url)) => {
+                let engine = self.wanted_engine(index, &url);
+                self.load(index, &url, engine);
+            }
+            None => {}
+        }
+    }
+
+    fn reload(&mut self) {
+        let tab = self.tab_mut();
+        if tab.url.is_empty() {
+            return;
+        }
+        if tab.error.is_some() {
+            let url = tab.url.clone();
+            tab.trail.fresh_view();
+            let engine = tab.engine;
+            return self.load(self.current, &url, engine);
+        }
+        tab.typed = false;
+        match &tab.view {
+            View::Full { view, .. } => {
+                let _ = view.reload();
+            }
+            View::Fast { page, .. } => {
+                let page = *page;
+                if let Some(fast) = &self.fast {
+                    fast.engine.reload(page);
+                }
+            }
+            View::None => {}
+        }
+    }
+
+    /// Opens the same address in the other engine.
+    fn use_mode(&mut self, index: usize, engine: EngineKind, notice: Option<Notice>) {
+        let tab = &mut self.tabs[index];
+        tab.error = None;
+        if tab.engine != engine {
+            // The new page scrolls to where the old one was.
+            self.sleep(index);
+            let tab = &mut self.tabs[index];
+            tab.engine = engine;
+            tab.loading = true;
+            tab.blocked = 0;
+        }
+        self.tabs[index].notice = notice;
+        self.unsaved = true;
+    }
+
+    fn switch_to_full(&mut self, index: usize, reason: SwitchReason) {
+        let tab = &mut self.tabs[index];
+        if tab.engine == EngineKind::Full {
+            return;
+        }
+        if !reason.is_automatic() {
+            tab.notice = Some(Notice::Video);
+            return;
+        }
+        if let Some(site) = site_of(&tab.url) {
+            tab.only_here = Some((site, EngineKind::Full));
+        }
+        let notice = if reason == SwitchReason::Password { Notice::Password } else { Notice::Broke };
+        self.use_mode(index, EngineKind::Full, Some(notice));
+    }
+
+    // Events
+
+    fn address_changed(&mut self, id: TabId, url: String) {
+        let Some(index) = self.index(id) else { return };
+        if url.is_empty() || url == "about:blank" {
+            return;
+        }
+        let tab = &mut self.tabs[index];
+        if tab.url == url {
+            return;
+        }
+        let moved_site = site_of(&tab.url) != site_of(&url);
+        tab.trail.changed(&url);
+        tab.url = url.clone();
+        self.unsaved = true;
+        if !moved_site {
+            return;
+        }
+        self.tabs[index].notice = None;
+        // Following a link keeps the mode, unless the person chose another one for the new site.
+        let choice = self.store.site_choice(&url).filter(|_| self.fast_available());
+        if choice.is_some_and(|c| c != self.tabs[index].engine && self.wanted_engine(index, &url) == c) {
+            self.tabs[index].scroll = 0.0;
+            self.use_mode(index, choice.expect("checked"), None);
+        }
+    }
+
+    fn title_changed(&mut self, id: TabId, title: String) {
+        let Some(index) = self.index(id) else { return };
+        let tab = &mut self.tabs[index];
+        if title.is_empty() || tab.title == title {
+            return;
+        }
+        tab.title = title.clone();
+        let (url, private) = (tab.url.clone(), tab.private);
+        if !private {
+            self.store.set_title(&url, &title);
+        }
+        self.unsaved = true;
+    }
+
+    fn loading_changed(&mut self, id: TabId, on: bool) {
+        let Some(index) = self.index(id) else { return };
+        if let Some(url) = self.tabs[index].full().and_then(|v| v.url().ok()) {
+            self.address_changed(id, url);
+        }
+        let Some(tab) = self.tabs.get_mut(index) else { return };
+        tab.loading = on;
+        if on {
+            tab.typed = false;
+            tab.playing = false;
+            return;
+        }
+        tab.trail.finished();
+        if !tab.private && tab.error.is_none() {
+            let (url, title) = (tab.url.clone(), tab.title.clone());
+            self.store.visit(&url, &title);
+        }
+    }
+
+    fn take_full_events(&mut self) {
+        while let Ok(event) = self.inbox.try_recv() {
+            match event {
+                FullEvent::Loading { tab, on } => self.loading_changed(tab, on),
+                FullEvent::Title { tab, title } => self.title_changed(tab, title),
+                FullEvent::Moved { tab } => {
+                    if let Some(url) = self.index(tab).and_then(|i| self.tabs[i].full()?.url().ok()) {
+                        self.address_changed(tab, url.clone());
+                        if let Some(t) = self.index(tab).map(|i| &self.tabs[i]).filter(|t| !t.private) {
+                            let title = t.title.clone();
+                            self.store.visit(&url, &title);
+                        }
+                    }
+                }
+                FullEvent::NewTab { tab, url } => {
+                    let private = self.index(tab).is_some_and(|i| self.tabs[i].private);
+                    self.open(&url, private, false);
+                }
+                FullEvent::Shortcut(action) => self.todo.push(Do::Shortcut(action)),
+                FullEvent::Scrolled { tab, y } => {
+                    if let Some(i) = self.index(tab) {
+                        self.tabs[i].scroll = y;
+                    }
+                }
+                FullEvent::Pressed => {
+                    self.menu = false;
+                    self.address = Address::default();
+                }
+                FullEvent::Typed { tab } => {
+                    if let Some(i) = self.index(tab) {
+                        self.tabs[i].typed = true;
+                    }
+                }
+                FullEvent::Playing { tab, on } => {
+                    if let Some(i) = self.index(tab) {
+                        self.tabs[i].playing = on;
+                    }
+                }
+                FullEvent::Found { tab, current, total } => {
+                    if let Some(i) = self.index(tab) {
+                        (self.tabs[i].find.current, self.tabs[i].find.total) = (current, total);
+                    }
+                }
+                FullEvent::DownloadStarted { url, path, private } => {
+                    self.say(format!("Downloading {}", file_name(&path)));
+                    let id = format!("full-{}-{}", now(), path.display());
+                    let download = Download { id, url, path, received: 0, total: 0, state: DownloadState::Running, at: now() };
+                    let kept = self.store.put_download(download, !private);
+                    self.keep(kept);
+                }
+                FullEvent::DownloadDone { url, ok } => {
+                    let found = self.store.downloads.iter_mut().rev().find(|d| d.url == url && d.state == DownloadState::Running);
+                    let Some(d) = found else { continue };
+                    d.received = std::fs::metadata(&d.path).map_or(0, |m| m.len());
+                    d.total = d.received;
+                    d.state = if ok { DownloadState::Done } else { DownloadState::Failed };
+                    let text = if ok { format!("Downloaded {}", file_name(&d.path)) } else { format!("{} didn't download", file_name(&d.path)) };
+                    self.say(text);
+                    let kept = self.store.save_downloads();
+                    self.keep(kept);
+                }
+            }
+        }
+        while let Ok((id, url)) = self.unknown_sites.1.try_recv() {
+            // Behind a proxy the lookup can fail for sites that load well, and those have a title.
+            if let Some(tab) = self.index(id).map(|i| &mut self.tabs[i]).filter(|t| t.url == url && t.title.is_empty()) {
+                tab.error = Some("not found".into());
+                tab.loading = false;
+            }
+        }
+    }
+
+    fn take_fast_events(&mut self, ctx: &egui::Context) {
+        while let Some(event) = self.fast.as_ref().and_then(|f| f.events.try_recv().ok()) {
+            match event {
+                Event::Opened { page } => self.unmatched.push(page),
+                Event::Loading { page, on } => {
+                    if let Some(id) = self.by_page(page).map(|t| t.id) {
+                        self.loading_changed(id, on);
+                    }
+                    if !on {
+                        self.restore_scroll(page);
+                    }
+                }
+                Event::LoadFailed { page, url, error } => {
+                    if let Some(tab) = self.by_page(page) {
+                        tab.loading = false;
+                        tab.url = url;
+                        tab.error = Some(error);
+                    }
+                }
+                Event::Url { page, url } => {
+                    if let Some(id) = self.by_page(page).map(|t| t.id) {
+                        self.address_changed(id, url);
+                    }
+                }
+                Event::Title { page, title } => {
+                    if let Some(id) = self.by_page(page).map(|t| t.id) {
+                        self.title_changed(id, title);
+                    }
+                }
+                Event::Frame { page, frame } => {
+                    let Some(tab) = self.by_page(page) else { continue };
+                    let image = ColorImage::from_rgb([frame.width, frame.height], &frame.rgb);
+                    match &mut tab.picture {
+                        Some(picture) => picture.set(image, TextureOptions::LINEAR),
+                        None => tab.picture = Some(ctx.load_texture("page", image, TextureOptions::LINEAR)),
+                    }
+                }
+                Event::Pointer { page, cursor, link } => {
+                    if let Some(tab) = self.by_page(page) {
+                        tab.cursor = fast::cursor(&cursor);
+                        tab.link = link;
+                    }
+                }
+                Event::Needs { page, need } => {
+                    let Some(index) = self.tabs.iter().position(|t| t.page() == Some(page)) else { continue };
+                    // The person may have asked for fast mode here in spite of the password field.
+                    let tab = &self.tabs[index];
+                    let insisted = matches!((&tab.only_here, site_of(&tab.url)), (Some((s, EngineKind::Fast)), Some(site)) if *s == site);
+                    let reason = if need == Need::Password { SwitchReason::Password } else { SwitchReason::Media };
+                    if !insisted {
+                        self.switch_to_full(index, reason);
+                    }
+                }
+                Event::NewPage { page, url } => {
+                    let private = self.by_page(page).is_some_and(|t| t.private);
+                    self.open(&url, private, false);
+                }
+                Event::Dialog { page, kind, message, input } => {
+                    if let Some(tab) = self.by_page(page) {
+                        tab.dialog = Some(Dialog { kind, message, input });
+                    }
+                }
+                Event::Select { page, x, y, width, options, selected } => {
+                    if let Some(tab) = self.by_page(page) {
+                        tab.drop_down = Some(DropDown { x: x as f32, y: y as f32, width: width as f32, options, selected });
+                    }
+                }
+                Event::Found { page, current, total } => {
+                    if let Some(tab) = self.by_page(page) {
+                        (tab.find.current, tab.find.total) = (current, total);
+                    }
+                }
+                Event::Copied { text } => ctx.copy_text(text),
+                Event::Scrolled { page, y } => {
+                    if let Some(tab) = self.by_page(page).filter(|t| !t.loading) {
+                        tab.scroll = y;
+                    }
+                }
+                Event::Blocked { page } => {
+                    if let Some(tab) = self.by_page(page) {
+                        tab.blocked += 1;
+                    }
+                }
+                Event::Download(d) => {
+                    let state = match d.finished {
+                        None => DownloadState::Running,
+                        Some(true) => DownloadState::Done,
+                        Some(false) => DownloadState::Failed,
+                    };
+                    let old = self.store.downloads.iter().find(|o| o.id == d.id).map(|o| o.at);
+                    let name = file_name(&d.path);
+                    match (old, state) {
+                        (None, DownloadState::Running) => self.say(format!("Downloading {name}")),
+                        (_, DownloadState::Done) => self.say(format!("Downloaded {name}")),
+                        (_, DownloadState::Failed) => self.say(format!("{name} didn't download")),
+                        _ => {}
+                    }
+                    let private = self.tab().private;
+                    let download =
+                        Download { id: d.id, url: d.url, path: d.path, received: d.received, total: d.total, state, at: old.unwrap_or_else(now) };
+                    let kept = self.store.put_download(download, state != DownloadState::Running && !private);
+                    self.keep(kept);
+                }
+                Event::Crashed { page } => {
+                    if let Some(index) = self.tabs.iter().position(|t| t.page() == Some(page)) {
+                        self.switch_to_full(index, SwitchReason::Crash);
+                    }
+                }
+                Event::Exited => {
+                    let lost: Vec<_> = (0..self.tabs.len()).filter(|i| self.tabs[*i].page().is_some()).collect();
+                    self.stop_fast();
+                    for index in lost {
+                        if index == self.current {
+                            self.switch_to_full(index, SwitchReason::Crash);
+                        } else {
+                            self.sleep(index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn restore_scroll(&mut self, page: PageId) {
+        let Some(y) = self.by_page(page).map(|t| t.scroll).filter(|y| *y > 0.0) else { return };
+        if let Some(fast) = &self.fast {
+            fast.engine.scroll_to(page, y);
+        }
+    }
+
+    // Actions
+
+    fn act(&mut self, action: Action, ctx: &egui::Context) {
+        let count = self.tabs.len();
+        match action {
+            Action::NewTab => self.new_tab(self.tab().private),
+            Action::NewPrivateTab => self.new_tab(true),
+            Action::CloseTab if self.sheet.is_some() => self.sheet = None,
+            Action::CloseTab if count == 1 && self.tab().url.is_empty() => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Action::CloseTab => self.close(self.current),
+            Action::ReopenTab => {
+                if let Some(saved) = self.closed.pop() {
+                    let id = self.id();
+                    self.tabs.push(Tab::restored(id, saved));
+                    self.select(count);
+                }
+            }
+            Action::NextTab => self.select((self.current + 1) % count),
+            Action::PreviousTab => self.select((self.current + count - 1) % count),
+            Action::Tab(i) if i < count => self.select(i),
+            Action::Tab(_) => {}
+            Action::LastTab => self.select(count - 1),
+            Action::Address => {
+                self.sheet = None;
+                self.address.focus = true;
+            }
+            Action::Reload => self.reload(),
+            Action::Back => self.step(-1),
+            Action::Forward => self.step(1),
+            Action::Find => {
+                if !self.tab().url.is_empty() && self.sheet.is_none() {
+                    let find = &mut self.tab_mut().find;
+                    (find.open, find.focus) = (true, true);
+                }
+            }
+            Action::Bookmark => {
+                let (url, title) = (self.tab().url.clone(), self.tab().name());
+                if !url.is_empty() {
+                    match self.store.toggle_bookmark(&url, &title) {
+                        Ok(true) => self.say("Bookmarked"),
+                        Ok(false) => self.say("Bookmark removed"),
+                        Err(e) => self.keep(Err(e)),
+                    }
+                }
+            }
+            Action::Bookmarks => self.show(Sheet::Bookmarks),
+            Action::History => self.show(Sheet::History),
+            Action::Downloads => self.show(Sheet::Downloads),
+            Action::Settings => self.show(Sheet::Settings),
+            Action::ZoomIn => self.zoom(1.1),
+            Action::ZoomOut => self.zoom(1.0 / 1.1),
+            Action::ZoomReset => self.zoom(0.0),
+            Action::ToggleMode => {
+                let tab = self.tab();
+                if self.fast_available() && !tab.url.is_empty() {
+                    let engine = if tab.engine == EngineKind::Fast { EngineKind::Full } else { EngineKind::Fast };
+                    let remember = !tab.private;
+                    self.todo.push(Do::Mode { engine, remember, notice: Notice::Changed { remembered: remember } });
+                }
+            }
+        }
+    }
+
+    fn show(&mut self, sheet: Sheet) {
+        self.sheet = (self.sheet != Some(sheet)).then_some(sheet);
+        self.filter.clear();
+        self.menu = false;
+        self.address = Address::default();
+    }
+
+    /// 0 goes back to normal size.
+    fn zoom(&mut self, by: f64) {
+        let tab = self.tab_mut();
+        let zoom = if by == 0.0 { 1.0 } else { (tab.zoom * by).clamp(0.3, 4.0) };
+        tab.zoom = if (zoom - 1.0).abs() < 0.03 { 1.0 } else { zoom };
+        if let Some(view) = tab.full() {
+            let _ = view.zoom(tab.zoom);
+        }
+        let text = format!("Zoom {:.0}%", self.tab().zoom * 100.0);
+        self.say(text);
+    }
+
+    pub fn find(&mut self, backwards: bool, restart: bool) {
+        let tab = self.tab();
+        let text = &tab.find.text;
+        match &tab.view {
+            View::Full { view, .. } => full::find(view, text, backwards, restart),
+            View::Fast { page, .. } => {
+                if let Some(fast) = &self.fast {
+                    fast.engine.find(*page, text, backwards, restart);
+                }
+            }
+            View::None => {}
+        }
+    }
+
+    pub fn close_find(&mut self) {
+        self.tab_mut().find.text.clear();
+        self.find(false, true);
+        self.tab_mut().find = Default::default();
+        self.focus_page();
+    }
+
+    pub fn focus_page(&self) {
+        if let Some(view) = self.tab().full() {
+            let _ = view.focus();
+        }
+    }
+
+    /// Takes the keyboard back from a full-mode page, for a field of our own.
+    pub fn focus_window(&mut self) {
+        self.take_keyboard = true;
+    }
+
+    fn run(&mut self, what: Do, ctx: &egui::Context) {
+        match what {
+            Do::Shortcut(action) => self.act(action, ctx),
+            Do::Select(id) => {
+                if let Some(i) = self.index(id) {
+                    self.select(i);
+                }
+            }
+            Do::Close(id) => {
+                if let Some(i) = self.index(id) {
+                    self.close(i);
+                }
+            }
+            Do::Sleep(id) => {
+                if let Some(i) = self.index(id).filter(|i| *i != self.current) {
+                    self.sleep(i);
+                }
+            }
+            Do::SleepOthers => {
+                for i in (0..self.tabs.len()).filter(|i| *i != self.current).collect::<Vec<_>>() {
+                    self.sleep(i);
+                }
+            }
+            Do::Go(url) => {
+                self.sheet = None;
+                self.address = Address::default();
+                self.home_text.clear();
+                self.go(self.current, &url);
+                self.focus_page();
+            }
+            Do::Open { url, private, behind } => self.open(&url, private, behind),
+            Do::Show(sheet) => self.show(sheet),
+            Do::HideSheet => self.sheet = None,
+            Do::Mode { engine, remember, notice } => {
+                let url = self.tab().url.clone();
+                if remember {
+                    self.tab_mut().only_here = None;
+                    let kept = self.store.remember_engine(&url, engine);
+                    self.keep(kept);
+                } else if let Some(site) = site_of(&url) {
+                    self.tab_mut().only_here = Some((site, engine));
+                }
+                self.use_mode(self.current, engine, Some(notice));
+            }
+            Do::UndoMode => {
+                let url = self.tab().url.clone();
+                let Some(site) = site_of(&url) else { return };
+                if self.store.site_choice(&url) == Some(EngineKind::Full) {
+                    let kept = self.store.forget_engine(&site);
+                    self.keep(kept);
+                }
+                self.tab_mut().only_here = Some((site, EngineKind::Fast));
+                self.use_mode(self.current, EngineKind::Fast, None);
+            }
+            Do::Retry => self.reload(),
+            Do::StopLoading => {
+                let tab = self.tab_mut();
+                tab.loading = false;
+                match &tab.view {
+                    View::Full { view, .. } => {
+                        let _ = view.evaluate_script("window.stop()");
+                    }
+                    View::Fast { page, .. } => {
+                        let page = *page;
+                        if let Some(fast) = &self.fast {
+                            fast.engine.stop(page);
+                        }
+                    }
+                    View::None => {}
+                }
+            }
+            Do::RestartFast => {
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].page().is_some() {
+                        self.sleep(i);
+                    }
+                }
+                let kept = self.store.save_settings();
+                self.keep(kept);
+            }
+            Do::ClearHistory => {
+                self.store.clear_history();
+                let kept = self.store.flush();
+                self.keep(kept);
+                self.say("History cleared");
+            }
+            Do::ClearSiteData => {
+                if let Some(fast) = &self.fast {
+                    fast.engine.clear_cookies();
+                } else {
+                    let _ = std::fs::remove_dir_all(self.fast_profile());
+                }
+                self.clear_data = true;
+                self.say("Cookies and site data cleared");
+            }
+            Do::SaveSettings => {
+                let kept = self.store.save_settings();
+                self.keep(kept);
+            }
+        }
+    }
+
+    fn fast_profile(&self) -> PathBuf {
+        self.store.dir().join("fast")
+    }
+
+    // Every frame
+
+    fn pick_colors(&mut self, ctx: &egui::Context) {
+        let dark = match self.store.settings.theme {
+            Theme::System => ctx.system_theme() == Some(egui::Theme::Dark),
+            Theme::Light => false,
+            Theme::Dark => true,
+        };
+        let colors = if self.tabs.get(self.current).is_some_and(|t| t.private) {
+            theme::PRIVATE
+        } else if dark {
+            theme::DARK
+        } else {
+            theme::LIGHT
+        };
+        if self.window_title.is_empty() || colors != self.colors {
+            self.colors = colors;
+            colors.apply(ctx);
+        }
+    }
+
+    pub fn logic(&mut self, ctx: &egui::Context) {
+        self.take_full_events();
+        self.take_fast_events(ctx);
+        self.sample = self.meter.get();
+        self.match_processes();
+        self.sleep_idle(ctx);
+        if let Ok(text) = std::fs::read_to_string(&self.hand_over) {
+            let _ = std::fs::remove_file(&self.hand_over);
+            for line in text.lines() {
+                self.open_text(line);
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        let shortcuts = shortcuts::all();
+        ctx.input_mut(|input| {
+            for s in &shortcuts {
+                // `consume_key` lets extra Shift pass, so Ctrl+Shift+T would also open a tab.
+                if input.modifiers.shift == s.modifiers.shift && input.consume_key(s.modifiers, s.key) {
+                    self.todo.push(Do::Shortcut(s.action));
+                }
+            }
+        });
+        self.pick_colors(ctx);
+        let title = format!("{} - Light Browser", self.tab().name());
+        if title != self.window_title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+        if self.unsaved && self.saved_at.elapsed() > Duration::from_secs(2) {
+            self.save();
+        } else if self.unsaved {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        if let Some((_, since)) = &self.toast {
+            let left = Duration::from_secs(4).saturating_sub(since.elapsed());
+            if left.is_zero() {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+    }
+
+    /// Pages start one at a time, so new processes belong to the pages opened first.
+    fn match_processes(&mut self) {
+        let mut free: Vec<u32> =
+            self.sample.pages.keys().copied().filter(|id| !self.tabs.iter().any(|t| t.process == Some(*id))).collect();
+        free.sort();
+        while !free.is_empty() && !self.unmatched.is_empty() {
+            let page = self.unmatched.remove(0);
+            let process = free.remove(0);
+            if let Some(tab) = self.by_page(page) {
+                tab.process = Some(process);
+            }
+        }
+    }
+
+    fn sleep_idle(&mut self, ctx: &egui::Context) {
+        let current = self.current;
+        let can_sleep = |i: usize, t: &Tab| i != current && t.is_awake() && !t.playing && !t.typed && !t.loading;
+        let minutes = self.store.settings.sleep_after_minutes;
+        if minutes > 0 {
+            let limit = Duration::from_secs(minutes as u64 * 60);
+            let due: Vec<_> =
+                (0..self.tabs.len()).filter(|i| can_sleep(*i, &self.tabs[*i]) && self.tabs[*i].last_used.elapsed() >= limit).collect();
+            for i in due {
+                self.sleep(i);
+            }
+            if self.tabs.iter().enumerate().any(|(i, t)| can_sleep(i, t)) {
+                ctx.request_repaint_after(Duration::from_secs(30));
+            }
+        }
+        let limit = self.store.settings.memory_limit_mb as u64 * 1_000_000;
+        // Wait for a measurement that reflects the last tab put to sleep.
+        if limit > 0 && self.sample.total() > limit && self.last_limit_sleep.elapsed() > Duration::from_secs(6) {
+            let oldest = (0..self.tabs.len()).filter(|i| can_sleep(*i, &self.tabs[*i])).min_by_key(|i| self.tabs[*i].last_used);
+            if let Some(i) = oldest {
+                self.sleep(i);
+                self.last_limit_sleep = Instant::now();
+            }
+        }
+    }
+
+    pub fn save(&mut self) {
+        let mut current = 0;
+        let mut saved = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if !tab.private && !tab.url.is_empty() {
+                if i <= self.current {
+                    current = saved.len();
+                }
+                saved.push(tab.saved());
+            }
+        }
+        let kept = self.store.save_tabs(&saved, current).and_then(|_| self.store.flush());
+        self.keep(kept);
+        self.unsaved = false;
+        self.saved_at = Instant::now();
+    }
+
+    /// Runs what the person asked for, then makes the live pages match.
+    pub fn settle(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        for what in std::mem::take(&mut self.todo) {
+            self.run(what, ctx);
+            ctx.request_repaint();
+        }
+        if self.clear_data {
+            self.clear_data = false;
+            self.clear_full_data(frame);
+        }
+        if self.area.width() < 1.0 {
+            return;
+        }
+        if std::mem::take(&mut self.take_keyboard) {
+            if let Some(view) = self.tab().full() {
+                full::focus_window(frame, view);
+            }
+        }
+        let scale = ctx.pixels_per_point();
+        let covered = self.sheet.is_some();
+        for i in 0..self.tabs.len() {
+            let front = i == self.current && !covered && self.tabs[i].error.is_none();
+            if front && !self.tabs[i].is_awake() && !self.tabs[i].url.is_empty() {
+                self.wake(i, scale, ctx, frame);
+            }
+            let area = self.area;
+            let tab = &mut self.tabs[i];
+            match &mut tab.view {
+                View::Full { view, shown, bounds } => {
+                    let place = full::rect(area.translate(egui::vec2(0.0, self.push)), scale);
+                    if front && place != *bounds {
+                        let _ = view.set_bounds(place);
+                        *bounds = place;
+                    }
+                    if front != *shown {
+                        let _ = view.set_visible(front);
+                        *shown = front;
+                        if front && self.address.editing.is_none() && !self.address.focus {
+                            let _ = view.focus();
+                        } else if !front {
+                            full::focus_window(frame, view);
+                        }
+                    }
+                }
+                View::Fast { page, visible, size } => {
+                    let Some(fast) = &self.fast else { continue };
+                    let wanted = fast_size(area, scale, tab.zoom);
+                    if front && *size != wanted {
+                        fast.engine.resize(*page, wanted.0, wanted.1, wanted.2);
+                        *size = wanted;
+                    }
+                    if front != *visible {
+                        fast.engine.set_visible(*page, front);
+                        *visible = front;
+                        if !front {
+                            tab.picture = None;
+                        }
+                    }
+                }
+                View::None => {}
+            }
+        }
+    }
+
+    fn wake(&mut self, index: usize, scale: f32, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.tabs[index].engine == EngineKind::Fast && !self.start_fast(ctx) {
+            self.tabs[index].engine = EngineKind::Full;
+        }
+        let tab = &mut self.tabs[index];
+        tab.loading = true;
+        if tab.trail.can(0) {
+            tab.trail.fresh_view();
+        } else {
+            tab.trail = Trail::default();
+            tab.trail.load(&tab.url);
+        }
+        if tab.engine == EngineKind::Fast {
+            let fast = self.fast.as_ref().expect("started");
+            let size = fast_size(self.area, scale, tab.zoom);
+            let page = fast.engine.open(&tab.url, tab.private, size.0, size.1, size.2);
+            tab.view = View::Fast { page, visible: true, size };
+            return;
+        }
+        let bounds = full::rect(self.area, scale);
+        let setup = full::Setup {
+            tab: tab.id,
+            url: &tab.url,
+            private: tab.private,
+            bounds,
+            scroll: tab.scroll,
+            downloads: &self.downloads,
+        };
+        match full::open(frame, &mut self.context, &self.events, setup) {
+            Ok(view) => {
+                if tab.zoom != 1.0 {
+                    let _ = view.zoom(tab.zoom);
+                }
+                let _ = view.focus();
+                tab.view = View::Full { view, shown: true, bounds };
+            }
+            Err(e) => {
+                tab.loading = false;
+                tab.error = Some(format!("The system's web engine didn't start: {e}"));
+            }
+        }
+    }
+
+    fn start_fast(&mut self, ctx: &egui::Context) -> bool {
+        if self.fast.is_some() {
+            return true;
+        }
+        let Some(program) = &self.program else { return false };
+        let block = self.store.settings.block_ads;
+        match Fast::start(program, self.fast_profile(), self.downloads.clone(), block, &self.meter, ctx) {
+            Ok(fast) => self.fast = Some(fast),
+            Err(e) => {
+                self.program = None;
+                self.say(format!("Fast mode didn't start: {e}"));
+            }
+        }
+        self.fast.is_some()
+    }
+
+    fn clear_full_data(&mut self, frame: &eframe::Frame) {
+        if let Some(view) = self.tabs.iter().filter(|t| !t.private).find_map(Tab::full) {
+            let _ = view.clear_all_browsing_data();
+            return;
+        }
+        let bounds = full::rect(Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0)), 1.0);
+        let setup = full::Setup { tab: 0, url: "about:blank", private: false, bounds, scroll: 0.0, downloads: &self.downloads };
+        if let Ok(view) = full::open(frame, &mut self.context, &self.events, setup) {
+            let _ = view.set_visible(false);
+            let _ = view.clear_all_browsing_data();
+        }
+    }
+
+    /// Lets go of every page before the window goes away.
+    pub fn quit(&mut self) {
+        self.save();
+        for tab in &mut self.tabs {
+            tab.view = View::None;
+        }
+        self.stop_fast();
+    }
+}
+
+/// Viewport in CSS pixels, and device pixels for each of them.
+fn fast_size(area: Rect, scale: f32, zoom: f64) -> (u32, u32, f64) {
+    let css = |v: f32| ((v as f64 / zoom).round() as u32).max(1);
+    (css(area.width()), css(area.height()), scale as f64 * zoom)
+}
+
+pub fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned())
+}
