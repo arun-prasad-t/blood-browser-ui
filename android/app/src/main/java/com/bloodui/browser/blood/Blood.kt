@@ -77,8 +77,23 @@ class Blood(private val context: Context, private val blocks: (String) -> Boolea
         return started
     }
 
-    private fun fontConfig() = File(context.filesDir, "fonts.conf").apply {
-        if (!exists()) writeText("<?xml version=\"1.0\"?><fontconfig><dir>/system/fonts</dir><dir>/product/fonts</dir></fontconfig>")
+    /**
+     * Android's own fonts for every script, and before them the ones the engine looks for when a page asks for Arial,
+     * Courier or no font in particular. Without those it would take whichever font comes first.
+     */
+    private fun fontConfig(): File {
+        val fonts = File(context.filesDir, "fonts").apply { mkdirs() }
+        for (name in context.assets.list("fonts").orEmpty()) {
+            val copy = File(fonts, name)
+            if (!copy.exists()) {
+                val part = File(fonts, "$name.part")
+                context.assets.open("fonts/$name").use { from -> part.outputStream().use(from::copyTo) }
+                part.renameTo(copy)
+            }
+        }
+        return File(context.filesDir, "fonts.conf").apply {
+            writeText("<?xml version=\"1.0\"?><fontconfig><dir>$fonts</dir><dir>/system/fonts</dir><dir>/product/fonts</dir></fontconfig>")
+        }
     }
 
     /** Messages are JSON, each ended by a zero byte. */

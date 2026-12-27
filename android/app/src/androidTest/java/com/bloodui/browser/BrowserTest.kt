@@ -11,6 +11,8 @@ import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
+import com.bloodui.browser.core.Blocklist
+import com.bloodui.browser.core.Engine
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -41,6 +43,8 @@ class BrowserTest {
         "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
         "/two" to "<title>Page two</title><h1>Second page</h1>",
         "/nap" to "<title>Nap page</title><h1>Good morning</h1>",
+        "/ads" to "<title>Page with ads</title><h1>News</h1><script>addEventListener('load',()=>fetch('/loaded'))</script><script src='http://localhost:PORT/ad.js'></script>",
+        "/files" to "<title>Files page</title><a href='/notes.bin' style='font-size:40px'>Get notes</a>",
         "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
             <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
             <button onclick="this.textContent='Pressed';fetch('/pressed?yes')">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
@@ -64,7 +68,11 @@ class BrowserTest {
                             while (reader.readLine().isNotEmpty()) Unit
                             val path = target.substringBefore('?')
                             asked[path] = Uri.decode(target.substringAfter('?', ""))
-                            val body = pages[path]?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
+                            val body = pages[path]?.replace("PORT", "${server.localPort}")?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
+                            if (path == "/notes.bin") {
+                                s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=notes.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".toByteArray())
+                                return@use
+                            }
                             s.getOutputStream().write("HTTP/1.1 ${if (path in pages) "200 OK" else "404 Not Found"}\r\nContent-Type: text/html\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
                         }
                     }
@@ -87,6 +95,9 @@ class BrowserTest {
         assertNotNull("Not on the screen: $what", found)
         return found
     }
+
+    /** Waits for a page by its title. What's on the page isn't always told to tests, though it can be seen. */
+    private fun page(title: String) = find(By.clazz("android.webkit.WebView").text(title))
 
     private fun menu(entry: String) {
         find(By.desc("Menu")).click()
@@ -174,15 +185,15 @@ class BrowserTest {
 
     @Test fun e_tabsSleepAndWake() {
         open("/nap")
-        find(By.text("Good morning"))
+        page("Nap page")
         open("/two")
-        find(By.text("Second page"))
+        page("Page two")
         find(By.desc(java.util.regex.Pattern.compile("\\d+ tabs? open"))).click()
         find(By.text("Sleep others")).click()
         find(By.text("Asleep, using almost no memory"))
         picture("tabs")
         find(By.text("Nap page")).click()
-        find(By.text("Good morning"))
+        page("Nap page")
     }
 
     @Test fun f_privateTabsKeepNothing() {
@@ -216,7 +227,7 @@ class BrowserTest {
 
     @Test fun h_settingsOpen() {
         open("/one")
-        find(By.text("First page"))
+        page("Page one")
         menu("Settings")
         find(By.text("Search with"))
         picture("settings")
@@ -227,7 +238,7 @@ class BrowserTest {
     @Test fun i_fastModeDrawsTapsTypesAndScrolls() {
         assumeTrue("No Blood engine for this processor", app.blood.supported)
         open("/form")
-        find(By.text("Form"))
+        page("Form page")
         asked.clear()
         menu("Switch to fast mode")
         val page = find(By.desc("Page in fast mode"))
@@ -256,17 +267,54 @@ class BrowserTest {
     @Test fun j_fastModeHandsPasswordsAndVideoOver() {
         assumeTrue("No Blood engine for this processor", app.blood.supported)
         open("/two")
-        find(By.text("Second page"))
-        app.store.rememberEngine(base, com.bloodui.browser.core.Engine.Fast)
+        page("Page two")
+        app.store.rememberEngine(base, Engine.Fast)
         open("/video")
         find(By.text("Play in full mode"), 30)
         picture("fast-video")
         find(By.text("Play in full mode")).click()
-        find(By.text("Film"))
+        page("Video page")
         open("/password")
         find(By.text(java.util.regex.Pattern.compile("This page asks for a password.*")), 30)
-        find(By.text("Sign in"))
+        page("Sign in page")
         picture("fast-password")
         app.store.forgetEngine("127.0.0.1")
+    }
+
+    /** Nothing on the real list is on this phone, so the list is swapped for one that names it. */
+    private fun adsAreBlocked(engine: Engine) {
+        App::class.java.getDeclaredField("blocklist\$delegate").apply { isAccessible = true }.set(app, lazyOf(Blocklist(sequenceOf("localhost"))))
+        app.store.rememberEngine(base, engine)
+        for (block in listOf(false, true)) {
+            app.store.settings = app.store.settings.copy(blockAds = block)
+            asked.clear()
+            open("/ads?$block")
+            until("The page loaded") { "/loaded" in asked }
+            assertEquals("The ad was asked for", !block, "/ad.js" in asked)
+        }
+        app.store.forgetEngine("127.0.0.1")
+    }
+
+    @Test fun k_adsAreBlockedInFullMode() = adsAreBlocked(Engine.Full)
+
+    @Test fun l_adsAreBlockedInFastMode() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        adsAreBlocked(Engine.Fast)
+    }
+
+    @Test fun m_downloadsAreSavedAndListed() {
+        open("/files")
+        page("Files page")
+        Thread.sleep(1000)
+        val dp = context.resources.displayMetrics.density
+        val box = find(By.clazz("android.webkit.WebView")).visibleBounds
+        device.click(box.left + (60 * dp).toInt(), box.top + (30 * dp).toInt())
+        find(By.text("Download notes.bin?"))
+        find(By.text("Download")).click()
+        until("The file was asked for") { "/notes.bin" in asked }
+        menu("Downloads")
+        find(By.text(java.util.regex.Pattern.compile("5(\\.00)? B · .*")))
+        picture("downloads")
+        find(By.desc("Back")).click()
     }
 }

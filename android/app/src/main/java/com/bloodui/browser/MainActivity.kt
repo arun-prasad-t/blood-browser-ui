@@ -754,8 +754,8 @@ class MainActivity : Activity(), FullPageActivity {
             store.rememberEngine(tab.url, engine)
         } else {
             tab.engine = engine
-            // "Back to ..." takes back an "Always" too.
-            if (store.siteChoice(tab.url).let { it != null && it != engine }) Address.site(tab.url)?.let(store::forgetEngine)
+            // "Back to ..." takes back an "Always" too. Playing one video doesn't.
+            if (tab.notice != Notice.MediaInFast && store.siteChoice(tab.url).let { it != null && it != engine }) Address.site(tab.url)?.let(store::forgetEngine)
         }
         switched(tab, engine, when {
             engine == Engine.Fast -> if (always) Notice.FastAlways else Notice.FastOnce

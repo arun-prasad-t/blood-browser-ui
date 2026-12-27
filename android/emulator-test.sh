@@ -6,8 +6,8 @@ apks=$1 out=$2
 mkdir -p "$out"
 adb logcat -c
 adb shell mkdir -p /data/local/tmp/shots
-adb install -r "$(find "$apks" -name app-debug.apk)" || exit 1
-adb install -r "$(find "$apks" -name app-debug-androidTest.apk)" || exit 1
+adb install -r -g "$(find "$apks" -name app-debug.apk)" || exit 1
+adb install -r -g "$(find "$apks" -name app-debug-androidTest.apk)" || exit 1
 adb shell am instrument -w com.bloodui.browser.test/androidx.test.runner.AndroidJUnitRunner | tee "$out/tests.txt"
 adb pull /data/local/tmp/shots "$out" >/dev/null
 adb logcat -d >"$out/logcat.txt"
