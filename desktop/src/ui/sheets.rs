@@ -369,6 +369,8 @@ impl App {
         } else {
             let text = if cfg!(windows) {
                 "Fast mode isn't available on Windows yet. Every page uses the system's web engine."
+            } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+                "Fast mode needs a Mac with Apple silicon. Every page uses the system's web engine."
             } else {
                 "The fast engine isn't next to this app, so every page uses the system's web engine."
             };

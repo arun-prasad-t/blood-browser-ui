@@ -31,6 +31,10 @@ pub fn program() -> Option<PathBuf> {
         // Blood 0.1.7 can't yet give each page its own process on Windows.
         return None;
     }
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        // Blood is only built for Apple silicon.
+        return None;
+    }
     let here = std::env::current_exe().ok()?.canonicalize().ok()?;
     let folder = here.parent()?;
     std::env::var_os("BLOOD_BROWSER_BIN")

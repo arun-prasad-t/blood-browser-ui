@@ -45,7 +45,8 @@ jobs:
         run: BLOOD_BROWSER_BIN=$(ls -d "$PWD"/target/package/light-browser-*/blood-browser) cargo test --locked
 
   macos:
-    runs-on: macos-15
+    # Macs with Apple silicon are often all taken at GitHub, and this one builds for both kinds.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -70,7 +71,26 @@ jobs:
         if: always()
         with: { name: screenshots-macos, path: shots/*, if-no-files-found: ignore }
       - name: Tests
-        run: BLOOD_BROWSER_BIN="$PWD/target/package/Light Browser.app/Contents/Resources/blood-browser" cargo test --locked
+        run: cargo test --locked
+
+  macos-apple-silicon:
+    needs: macos
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: light-browser-macos }
+      - name: Run it
+        run: |
+          mkdir -p shots
+          ditto -x -k light-browser-macos.zip .
+          codesign --verify --deep "Light Browser.app"
+          (for i in 1 2 3 4 5 6; do sleep 3; screencapture -x shots/apple-silicon-$i.png; done) &
+          perl -e 'alarm 150; exec @ARGV' "Light Browser.app/Contents/MacOS/light-browser" --smoke
+      - name: Pictures in the log
+        if: always()
+        continue-on-error: true
+        run: |
+          for i in 1 3 5; do sips -Z 1000 -s format jpeg -s formatOptions 50 shots/apple-silicon-$i.png --out s.jpg >/dev/null; echo "PIC arm-$i $(base64 -i s.jpg | tr -d '\n')"; done
 
   windows:
     runs-on: windows-2022
