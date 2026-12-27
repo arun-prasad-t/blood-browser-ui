@@ -199,6 +199,8 @@ fn guest_scripts_have_a_world_and_an_answer() {
         Event::Said { page: p, binding, context, text } if p == page && binding == "tell" && text == "hi" => Some(context),
         _ => None,
     });
+    // It speaks before the page is read, whose own title would replace the ones below.
+    live.title("/one new");
     live.engine.remote().run_in(page, context, "done('ran ')");
     live.title("ran functionnumber");
     live.engine.run(page, Some("guest"), "done('again ')");
