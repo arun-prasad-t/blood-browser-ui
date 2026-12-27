@@ -105,6 +105,8 @@ class FastPage(
             answer(r?.optJSONObject("result")?.opt("value"))
         }
 
+    override fun ask(script: String, answer: (String?) -> Unit) = run(script) { answer(it as? String) }
+
     private fun event(method: String, params: JSONObject) {
         if (destroyed) return
         when (method) {

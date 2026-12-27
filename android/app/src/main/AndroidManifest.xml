@@ -24,6 +24,13 @@
         android:name="android.hardware.location"
         android:required="false" />
 
+    <!-- The reader's voice. Without this Android 11 and later hide it. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <!-- A browser opens http pages too. -->
     <application
         android:name=".App"

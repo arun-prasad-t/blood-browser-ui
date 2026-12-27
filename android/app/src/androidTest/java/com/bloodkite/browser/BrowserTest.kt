@@ -61,6 +61,8 @@ class BrowserTest {
             <button onclick="this.textContent='Pressed';fetch('/pressed?yes');setTimeout(()=>fetch('/height?'+this.offsetHeight),500)">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
         "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
         "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
+        "/article" to "<title>Kites at dusk</title><nav><a href=/one>Home</a></nav><article><h1>Kites at dusk</h1>${(1..9).joinToString("") {
+            "<p>Paragraph $it goes on for long enough to look like the real text of an article, with commas, clauses, and more words than a menu would ever hold in one single place on a page.</p>" }}<p><a href=/two>Go to two</a></p></article>",
         "/cookie" to "<h1 id=h></h1><script>h.textContent=document.title='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
     )
 
@@ -121,6 +123,7 @@ class BrowserTest {
 
     /** Waits for a page by its title. What's on the page isn't always told to tests, though it can be seen. */
     private fun page(title: String) = find(By.clazz("android.webkit.WebView").text(title))
+    private fun page(title: java.util.regex.Pattern) = find(By.clazz("android.webkit.WebView").text(title))
 
     private fun menu(entry: String) {
         find(By.desc("Menu")).click()
@@ -360,5 +363,119 @@ class BrowserTest {
         find(By.text(java.util.regex.Pattern.compile("5(\\.00)? B · .*")))
         picture("downloads")
         find(By.desc("Back")).click()
+    }
+
+    private val tabsButton = By.desc(java.util.regex.Pattern.compile("\\d+ tabs? open"))
+
+    private fun readerOpens(name: String) {
+        find(By.desc("Reader view"), 30).click()
+        find(By.desc("Bigger text"), 30).click()
+        page("Kites at dusk")
+        picture(name)
+        assertEquals(110, app.store.settings.readerPercent)
+        find(By.desc("Smaller text")).click()
+    }
+
+    @Test fun n_readerShowsTheArticle() {
+        open("/article")
+        page("Kites at dusk")
+        readerOpens("reader")
+        // Not every test phone has a voice. Without one the app must say so and carry on.
+        find(By.desc("Read aloud")).click()
+        Thread.sleep(3000)
+        picture("reader-aloud")
+        // Turning the phone builds the screen again.
+        device.setOrientationLeft()
+        find(By.desc("Read aloud"))
+        picture("reader-turned")
+        device.setOrientationNatural()
+        find(By.desc("Read aloud"))
+        device.pressBack()
+        find(By.desc("Menu"))
+        open("/two")
+        page("Page two")
+        assertTrue("The reader is offered for a page without an article", !device.wait(Until.hasObject(By.desc("Reader view")), 2500))
+    }
+
+    @Test fun o_readerWorksInFastMode() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        app.store.rememberEngine(base, Engine.Fast)
+        open("/article")
+        readerOpens("reader-fast")
+        device.pressBack()
+    }
+
+    @Test fun p_closedTabsComeBack() {
+        open("/nap")
+        page("Nap page")
+        open("/two")
+        page("Page two")
+        find(tabsButton).click()
+        find(By.desc("Close Nap page")).click()
+        find(By.text("Undo"))
+        picture("undo")
+        find(By.text("Undo")).click()
+        find(By.desc("Close Nap page")).click()
+        assertTrue("The tab is still listed", device.wait(Until.gone(By.desc("Close Nap page")), 5000))
+        // The list can be longer than the screen after the other tests.
+        repeat(6) { if (!device.hasObject(By.text("Recently closed"))) device.swipe(device.displayWidth / 2, device.displayHeight * 6 / 10, device.displayWidth / 2, device.displayHeight / 5, 20) }
+        find(By.text("Recently closed")).click()
+        find(By.text("Nap page"))
+        picture("closed")
+        find(By.text("Nap page")).click()
+        page("Nap page")
+    }
+
+    @Test fun q_swipingTheBarChangesTabs() {
+        open("/one")
+        page("Page one")
+        open("/two")
+        page("Page two")
+        val bar = find(By.desc("Address bar")).visibleBounds
+        device.swipe(bar.left, bar.centerY(), bar.right, bar.centerY(), 15)
+        page("Page one")
+        device.swipe(bar.right, bar.centerY(), bar.left, bar.centerY(), 15)
+        page("Page two")
+    }
+
+    @Test fun r_httpsOnlyAsksBeforeOpeningAnInsecureSite() {
+        // This phone's other name for itself, which isn't one that HTTPS-only mode leaves alone.
+        assumeTrue("This phone doesn't know ip6-localhost", runCatching { java.net.InetAddress.getByName("ip6-localhost") }.isSuccess)
+        app.store.settings = app.store.settings.copy(httpsOnly = true)
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://ip6-localhost:${server.localPort}/one")).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            find(By.text(java.util.regex.Pattern.compile(".* has no secure version")), 30)
+            picture("https-only")
+            assertTrue("The page was asked for without https", "/one" !in requests)
+            find(By.text("Open it anyway")).click()
+            page("Page one")
+        } finally {
+            app.store.settings = app.store.settings.copy(httpsOnly = false)
+        }
+    }
+
+    @Test fun s_moreForThisPage() {
+        open("/two")
+        page("Page two")
+        menu("More for this page")
+        find(By.text("Print or save as PDF"))
+        picture("page-menu")
+        device.pressBack()
+    }
+
+    @Test fun t_quitForgetsEverything() {
+        app.store.settings = app.store.settings.copy(clearOnQuit = true)
+        try {
+            open("/cookie")
+            page("Cookie seen=yes|Cookie none".toPattern())
+            menu("Quit")
+            until("The app closed") { !device.hasObject(By.desc("Menu")) }
+            assertTrue(app.store.history().isEmpty())
+            open("/cookie")
+            page("Cookie none")
+            find(By.desc("1 tab open"))
+        } finally {
+            app.store.settings = app.store.settings.copy(clearOnQuit = false)
+        }
     }
 }

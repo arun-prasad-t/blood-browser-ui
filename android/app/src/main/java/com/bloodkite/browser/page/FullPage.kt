@@ -2,6 +2,7 @@ package com.bloodkite.browser.page
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -32,6 +33,7 @@ import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Blocklist
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.core.Settings
+import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 
 /** Things only the activity can do for a full page. */
@@ -48,6 +50,11 @@ interface FullPageActivity {
 
     /** The process that draws every full page is gone. */
     fun onRendererGone()
+}
+
+fun Context.isMetered(): Boolean {
+    val manager = getSystemService(ConnectivityManager::class.java)
+    return manager.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
 }
 
 /** A page in Android's own web engine. */
@@ -152,6 +159,9 @@ class FullPage(
         view.reload()
     }
 
+    override fun ask(script: String, answer: (String?) -> Unit) =
+        view.evaluateJavascript(script) { value -> answer(runCatching { JSONTokener(value).nextValue() as? String }.getOrNull()) }
+
     override fun save(): Bundle? = Bundle().takeIf { view.saveState(it) != null }?.apply { putBoolean("desktop", desktop) }
 
     override fun restore(state: Bundle): Boolean {
@@ -169,16 +179,11 @@ class FullPage(
         val s = settings()
         blockAds = s.blockAds
         view.settings.textZoom = s.textPercent
-        view.settings.blockNetworkImage = s.imagesOnWifiOnly && metered()
+        view.settings.blockNetworkImage = s.imagesOnWifiOnly && on.activity.isMetered()
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             // Sites with a dark design of their own use it. Others stay as they were drawn.
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(view.settings, false)
         }
-    }
-
-    private fun metered(): Boolean {
-        val manager = on.activity.getSystemService(ConnectivityManager::class.java)
-        return manager.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
     }
 
     override fun destroy() {
