@@ -147,6 +147,13 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
             true
         })
         .with_download_completed_handler(move |url, _, ok| done.send(FullEvent::DownloadDone { url, ok }));
+    #[cfg(target_os = "macos")]
+    {
+        // Without Safari's name in it, some sites say that the browser is too old.
+        builder = builder.with_user_agent(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15",
+        );
+    }
     builder.build_as_child(window)
 }
 
