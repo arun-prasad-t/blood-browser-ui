@@ -220,6 +220,11 @@ class FastView(context: Context, private val source: Source) : View(context) {
         }
     })
 
+    init {
+        // Nothing here answers to a double tap, and waiting for one would swallow the second of two quick taps.
+        gestures.setOnDoubleTapListener(null)
+    }
+
     @SuppressLint("ClickableViewAccessibility") // performClick runs in onSingleTapUp.
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val handled = gestures.onTouchEvent(event)

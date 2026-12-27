@@ -58,7 +58,7 @@ class BrowserTest {
         "/files" to "<title>Files page</title><a href='/notes.bin' style='font-size:40px'>Get notes</a>",
         "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
             <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
-            <button onclick="this.textContent='Pressed';fetch('/pressed?yes')">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
+            <button onclick="this.textContent='Pressed';fetch('/pressed?yes');setTimeout(()=>fetch('/height?'+this.offsetHeight),500)">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
         "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
         "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
         "/cookie" to "<title>Cookie page</title><h1 id=h></h1><script>h.textContent='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
@@ -124,6 +124,11 @@ class BrowserTest {
 
     private fun menu(entry: String) {
         find(By.desc("Menu")).click()
+        // An emulator that has just started can take over half a second for a tap, which makes it a long press.
+        if (device.wait(Until.hasObject(By.text(entry)), 5000) != true) {
+            android.util.Log.w("Browser", "The menu didn't open, pressing it again")
+            find(By.desc("Menu")).click()
+        }
         find(By.text(entry)).click()
     }
 
@@ -286,14 +291,15 @@ class BrowserTest {
         val box = page.visibleBounds
         val dp = context.resources.displayMetrics.density
         // The button is the second control under the heading.
-        device.click(box.left + (100 * dp).toInt(), box.top + (164 * dp).toInt())
+        device.click(box.left + (100 * dp).toInt(), box.top + (146 * dp).toInt())
         until("The button was pressed") { asked["/pressed"] == "yes" }
-        device.click(box.left + (100 * dp).toInt(), box.top + (108 * dp).toInt())
+        device.click(box.left + (100 * dp).toInt(), box.top + (98 * dp).toInt())
         until("The text box was chosen") { fast { it.editing } }
         note("Chosen")
         device.executeShellCommand("input text hello")
         until("The text arrived") { "/typed?hello" in requests }
         note("Typed, $requests,")
+        until("The button kept its size, 34 px") { asked["/height"] == "34" }
         Thread.sleep(1000)
         picture("fast-typed")
         device.pressBack()

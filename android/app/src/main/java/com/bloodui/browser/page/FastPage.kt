@@ -57,10 +57,8 @@ class FastPage(
     private var pageY = 0f
     private var mediaTold = ""
 
-    /** What the last look saw: a count of changes to the page, and its place. */
-    private var seenChanges = -1
-    private var seenX = 0f
-    private var seenY = 0f
+    /** The pictures no longer show what the page looks like. */
+    private var changed = true
     private var history: Pair<Int, List<Int>> = 0 to emptyList()
 
     init {
@@ -86,9 +84,11 @@ class FastPage(
                     send("Page.enable") { _, _ -> main.removeCallbacks(tooSlow) }
                     send("Emulation.setTouchEmulationEnabled", "enabled" to true)
                     sendAgent()
+                    // The page says when it changed. Page.startScreencast would too, but it lays the page out again at
+                    // the size of its pictures, and leaves it like that.
+                    send("Runtime.enable")
+                    send("Runtime.addBinding", "name" to TELL)
                     send("Page.addScriptToEvaluateOnNewDocument", "source" to SETUP)
-                    // Tiny pictures nobody looks at: they come only when the page changed, which is what we want to know.
-                    send("Page.startScreencast", "format" to "jpeg", "quality" to 1, "maxWidth" to 8, "maxHeight" to 8)
                     waitingUrl?.let(::load)
                 }
             }
@@ -117,7 +117,6 @@ class FastPage(
                 pageX = 0f
                 pageY = 0f
                 mediaTold = ""
-                seenChanges = -1
                 view.stopEditing()
                 view.clear()
                 host.onAddress(url)
@@ -136,10 +135,8 @@ class FastPage(
                 host.onProgress(100)
                 look()
             }
-            "Page.screencastFrame" -> {
-                send("Page.screencastFrameAck", "sessionId" to params.getInt("sessionId"))
-                look()
-            }
+            // Pictures of a page that only scrolled are still good.
+            "Runtime.bindingCalled" -> if (params.optString("name") == TELL) look(params.optString("payload") != "scroll")
             "Page.javascriptDialogOpening" -> dialog(params)
             "Inspector.targetCrashed" -> {
                 target?.let(blood::close)
@@ -153,7 +150,8 @@ class FastPage(
      * Reads what the page looks like now and draws it again. Changes come in bursts, so while one look is on its
      * way the next ones wait and become one.
      */
-    private fun look() {
+    private fun look(redraw: Boolean = true) {
+        changed = changed || redraw
         if (looking) {
             lookAgain = true
             return
@@ -165,10 +163,12 @@ class FastPage(
                 looking = false
                 if (lookAgain) {
                     lookAgain = false
-                    if (visible) look()
+                    if (visible) look(false)
                 }
             }, LOOK_GAP)
             if (destroyed || seen != generation || value !is String) return@run
+            if (changed) view.refresh()
+            changed = false
             show(JSONObject(value))
         }
     }
@@ -185,12 +185,6 @@ class FastPage(
         view.setPageSize(page.getDouble("w").toFloat().coerceAtMost(MAX_WIDTH), page.getDouble("h").toFloat())
         val y = page.getDouble("y").toFloat()
         val x = page.getDouble("x").toFloat()
-        // Scrolling alone also wakes this up, but the pictures of a page that only scrolled are still good.
-        val changes = page.getInt("n")
-        if (changes != seenChanges || x == seenX && y == seenY) view.refresh()
-        seenChanges = changes
-        seenX = x
-        seenY = y
         // The page scrolled itself, to an anchor for example.
         if (abs(y - pageY) > 2 || abs(x - pageX) > 2) view.scrollToCss(x, y)
         pageX = x
@@ -441,6 +435,8 @@ class FastPage(
     }
 
     private companion object {
+        /** What the page calls to say that it changed. */
+        const val TELL = "__bloodUiChanged"
         const val DESKTOP_WIDTH = 980
         const val MAX_WIDTH = 1600f
         const val LOOK_GAP = 120L
@@ -451,17 +447,26 @@ class FastPage(
          * Tiles are drawn once for the whole page, so a bar fixed to the screen would be drawn into the middle of
          * it. Bars stay at their place in the page instead and scroll away with it.
          */
-        const val SETUP = """(()=>{if(top!==self)return;const fix=()=>{for(const e of document.querySelectorAll('body *')){
+        const val SETUP = """(()=>{const d=document,say=window.$TELL||(()=>{});delete window.$TELL;
+            let waiting=false,again=false,moving=false,drawing=false;
+            const tell=()=>{if(waiting){again=true;return}waiting=true;say('change');setTimeout(()=>{waiting=false;if(again){again=false;tell()}},100)};
+            const move=()=>{tell();moving=d.getAnimations().some(a=>a.playState==='running');if(moving)setTimeout(move,250)};
+            const change=()=>{tell();if(!drawing&&d.querySelector('canvas,img[src*=".gif"]')){drawing=true;setInterval(tell,500)}};
+            const watch=n=>new MutationObserver(change).observe(n,{subtree:true,childList:true,attributes:true,characterData:true});
+            watch(d);const attach=Element.prototype.attachShadow;
+            Element.prototype.attachShadow=function attachShadow(o){const r=attach.call(this,o);watch(r);return r};
+            for(const t of ['load','input','change','focusin','focusout','toggle'])addEventListener(t,change,true);
+            for(const t of ['animationstart','transitionrun'])addEventListener(t,()=>{if(!moving)move()},true);
+            addEventListener('scroll',()=>say('scroll'),true);
+            if(top!==self)return;const fix=()=>{for(const e of document.querySelectorAll('body *')){
             const p=getComputedStyle(e).position;if(p==='fixed')e.style.setProperty('position','absolute','important');
             else if(p==='sticky')e.style.setProperty('position','relative','important')}};
-            addEventListener('DOMContentLoaded',fix);addEventListener('load',fix);
-            const n={n:0};Object.defineProperty(window,'__changes',{value:n});addEventListener('load',()=>n.n++,true);
-            new MutationObserver(()=>n.n++).observe(document,{subtree:true,childList:true,attributes:true,characterData:true})})()"""
+            addEventListener('DOMContentLoaded',fix);addEventListener('load',fix)})()"""
 
         const val LOOK = """(()=>{const d=document,r=d.documentElement,b=d.body||r;
             const rgb=e=>{const m=getComputedStyle(e).backgroundColor.match(/[\d.]+/g)||[];return m.length>3&&+m[3]===0?null:m.slice(0,3).map(Number)};
             const c=rgb(b)||rgb(r)||[255,255,255],seen=e=>{const q=e.getBoundingClientRect();return q.width>0&&q.height>0};
-            return JSON.stringify({url:location.href,title:d.title,n:window.__changes?__changes.n:0,x:scrollX,y:scrollY,
+            return JSON.stringify({url:location.href,title:d.title,x:scrollX,y:scrollY,
             w:Math.max(r.scrollWidth,innerWidth),h:Math.max(r.scrollHeight,innerHeight),r:c[0]|0,g:c[1]|0,b:c[2]|0,
             password:[...d.querySelectorAll('input[type=password]')].some(seen),
             media:[...d.querySelectorAll('video,audio[controls]')].some(seen)})})()"""
