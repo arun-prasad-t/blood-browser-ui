@@ -67,16 +67,23 @@ class FastPage(
         view.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
+    /** An engine that says nothing is as good as a stopped one. */
+    private val tooSlow = Runnable { if (!destroyed) host.onSwitchNeeded(SwitchReason.Crash) }
+
     private fun open() {
         if (target != null || destroyed) return
+        main.postDelayed(tooSlow, START_TIMEOUT)
         blood.open(context, ::event) { made ->
             when {
-                made == null -> host.onSwitchNeeded(SwitchReason.Crash)
+                made == null -> {
+                    main.removeCallbacks(tooSlow)
+                    if (!destroyed) host.onSwitchNeeded(SwitchReason.Crash)
+                }
                 destroyed -> blood.close(made)
                 else -> {
                     target = made
                     onResized()
-                    send("Page.enable")
+                    send("Page.enable") { _, _ -> main.removeCallbacks(tooSlow) }
                     send("Emulation.setTouchEmulationEnabled", "enabled" to true)
                     sendAgent()
                     send("Page.addScriptToEvaluateOnNewDocument", "source" to SETUP)
@@ -437,6 +444,7 @@ class FastPage(
         const val DESKTOP_WIDTH = 980
         const val MAX_WIDTH = 1600f
         const val LOOK_GAP = 120L
+        const val START_TIMEOUT = 15_000L
         val decoder = Executors.newSingleThreadExecutor { Thread(it, "tiles").apply { isDaemon = true } }
 
         /**

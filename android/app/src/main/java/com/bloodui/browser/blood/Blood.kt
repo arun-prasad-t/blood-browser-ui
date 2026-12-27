@@ -58,6 +58,7 @@ class Blood(private val context: Context, private val blocks: (String) -> Boolea
                     environment()["HOME"] = context.filesDir.path
                     environment()["XDG_CACHE_HOME"] = context.cacheDir.path
                     environment()["TMPDIR"] = context.cacheDir.path
+                    environment()["BLOOD_PROGRAM"] = program.path
                     environment()["FONTCONFIG_FILE"] = fontConfig().path
                 }.start()
         } catch (e: Exception) {
@@ -68,7 +69,7 @@ class Blood(private val context: Context, private val blocks: (String) -> Boolea
         val started = Run(process, process.outputStream, proxy)
         run = started
         Thread({ read(started) }, "blood-in").apply { isDaemon = true }.start()
-        Thread({ process.errorStream.bufferedReader().forEachLine { Log.w(TAG, it) } }, "blood-err").apply { isDaemon = true }.start()
+        Thread({ runCatching { process.errorStream.bufferedReader().forEachLine { Log.w(TAG, it) } } }, "blood-err").apply { isDaemon = true }.start()
         send("Target.setDiscoverTargets", JSONObject().put("discover", true))
         send("Browser.setDownloadBehavior", JSONObject().put("behavior", "deny").put("eventsEnabled", true))
         return started
@@ -115,7 +116,9 @@ class Blood(private val context: Context, private val blocks: (String) -> Boolea
 
     private fun receive(json: JSONObject) {
         if (json.has("id")) {
-            answers.remove(json.getInt("id"))?.invoke(json.optJSONObject("result"), json.optJSONObject("error")?.optString("message"))
+            val error = json.optJSONObject("error")?.optString("message")
+            if (error != null) Log.w(TAG, "Refused: $error")
+            answers.remove(json.getInt("id"))?.invoke(json.optJSONObject("result"), error)
             return
         }
         val method = json.optString("method")

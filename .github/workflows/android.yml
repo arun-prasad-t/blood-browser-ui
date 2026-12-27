@@ -19,7 +19,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: engine-out
-          key: blood-android-${{ hashFiles('android/engine/*') }}
+          key: blood-android-${{ hashFiles('android/engine/build.sh', 'android/engine/shim.c', 'android/engine/version.env') }}
       - name: Make room for the compiler, which needs about 22 GB
         if: steps.cache.outputs.cache-hit != 'true'
         run: |

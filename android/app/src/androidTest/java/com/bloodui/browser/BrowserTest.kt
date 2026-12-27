@@ -201,6 +201,8 @@ class BrowserTest {
     }
 
     @Test fun h_settingsOpen() {
+        open("/one")
+        find(By.text("First page"))
         menu("Settings")
         find(By.text("Search with"))
         picture("settings")
