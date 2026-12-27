@@ -33,8 +33,9 @@ jobs:
             timeout 150 light-browser --smoke'
       - name: Pictures in the log
         if: always()
+        continue-on-error: true
         run: |
-          for i in 2 4; do convert shots/linux-$i.png -resize 900x -quality 60 s.jpg; echo "PIC linux-$i $(base64 -w0 s.jpg)"; done
+          for i in 2; do convert shots/linux-$i.png -resize 900x -quality 60 s.jpg; echo "PIC linux-$i $(base64 -w0 s.jpg)"; done
       - uses: actions/upload-artifact@v4
         with: { name: light-browser-linux, path: dist/* }
       - uses: actions/upload-artifact@v4
@@ -60,6 +61,7 @@ jobs:
           perl -e 'alarm 150; exec @ARGV' "target/package/Light Browser.app/Contents/MacOS/light-browser" --smoke
       - name: Pictures in the log
         if: always()
+        continue-on-error: true
         run: |
           for i in 1 3 5; do sips -Z 1000 -s format jpeg -s formatOptions 50 shots/macos-$i.png --out s.jpg >/dev/null; echo "PIC macos-$i $(base64 -i s.jpg | tr -d '\n')"; done
       - uses: actions/upload-artifact@v4
@@ -107,6 +109,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "It ended with code $($p.ExitCode)" }
       - name: Pictures in the log
         if: always()
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
