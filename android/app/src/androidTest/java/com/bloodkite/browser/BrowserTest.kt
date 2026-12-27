@@ -17,6 +17,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
@@ -26,6 +28,7 @@ import androidx.webkit.WebViewFeature
 import com.bloodkite.browser.addons.Channel
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.page.FastView
+import com.bloodkite.browser.page.FullPage
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -144,9 +147,15 @@ class BrowserTest {
         return found
     }
 
-    /** Waits for a page by its title. What's on the page isn't always told to tests, though it can be seen. */
-    private fun page(title: String) = find(By.clazz("android.webkit.WebView").text(title))
-    private fun page(title: java.util.regex.Pattern) = find(By.clazz("android.webkit.WebView").text(title))
+    /** Waits for a page by its title. The app is asked, because newer web views don't tell theirs to tests. */
+    private fun page(title: String) = page(title.toPattern(java.util.regex.Pattern.LITERAL))
+    private fun page(title: java.util.regex.Pattern) = until("The page $title is open") {
+        device.hasObject(By.clazz("android.webkit.WebView")) && onMain {
+            val screen = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().firstOrNull()
+            val view = (screen?.tabs?.selected?.page as? FullPage)?.view
+            view != null && view.isShown && title.matcher(view.title.orEmpty()).matches()
+        }
+    }
 
     private fun menu(entry: String) {
         find(By.desc("Menu")).click()
@@ -261,7 +270,7 @@ class BrowserTest {
     }
 
     @Test fun f_privateTabsKeepNothing() {
-        assumeTrue("This WebView is too old for private tabs", com.bloodkite.browser.page.FullPage.privateTabsSupported())
+        assumeTrue("This WebView is too old for private tabs", FullPage.privateTabsSupported())
         open("/cookie")
         page("Cookie none")
         menu("Reload")
