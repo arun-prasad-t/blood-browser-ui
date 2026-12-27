@@ -107,8 +107,8 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
             !online -> "You’re offline" to "Connect to Wi-Fi or mobile data, then try again."
             failure.failure == Failure.NotFound -> "No site at $site" to
                 if (near != null) "You’ve been to a site with nearly the same address. Did you mean this one?" else "Check the address for a typing mistake."
-            failure.failure == Failure.NoHttps -> "$site has no secure version" to
-                "HTTPS-only mode is on. Without https, others on the same network can see and change what you read and type on this site."
+            failure.failure == Failure.NoHttps -> "$site didn’t open securely" to
+                "HTTPS-only mode is on, and this site didn’t answer over https. Without it, others on the same network can see and change what you read and type on this site."
             failure.failure == Failure.Insecure -> "$site can’t prove who it is" to
                 "${failure.detail} Someone could be pretending to be this site, so it wasn’t opened."
             else -> "$site didn’t open" to "The site may be down or too busy. ${failure.detail}"

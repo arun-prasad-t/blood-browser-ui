@@ -806,8 +806,16 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
             tab.page?.stop()
             noHttps(tab, url)
         } else {
-            tab.upgrade = Tab.Upgrade(url, secure)
+            val now = Tab.Upgrade(url, secure)
+            tab.upgrade = now
             load(tab, secure)
+            // Some servers leave a secure connection hanging, and the engine would wait half a minute or more.
+            main.postDelayed({
+                if (tab.upgrade === now && !now.answered && tab.failure == null && tab.url == secure && isOnline()) {
+                    tab.page?.stop()
+                    noHttps(tab, url)
+                }
+            }, 10_000)
         }
         return true
     }
@@ -973,7 +981,10 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
             progress.visibility = if (percent < 100) View.VISIBLE else View.INVISIBLE
         }
 
-        override fun onNavigationChanged() = checkReadable()
+        override fun onNavigationChanged() {
+            tab.upgrade?.let { if (it.to == tab.url) it.answered = true }
+            checkReadable()
+        }
 
         /** Asks a moment later, since many pages write their text only when they have loaded. */
         private fun checkReadable() {

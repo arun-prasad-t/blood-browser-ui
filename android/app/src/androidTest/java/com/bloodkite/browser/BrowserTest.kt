@@ -441,11 +441,12 @@ class BrowserTest {
     }
 
     @Test fun r_httpsOnlyAsksBeforeOpeningAnInsecureSite() {
-        // emulator-test.sh teaches the web view this name.
+        // emulator-test.sh teaches the web view this name. The server here waits for the rest of a line that never
+        // comes, as some real ones do, so this also tests that the app doesn't wait for long.
         app.store.settings = app.store.settings.copy(httpsOnly = true)
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://insecure.test:${server.localPort}/one")).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            find(By.text(java.util.regex.Pattern.compile(".* has no secure version")), 30)
+            find(By.text(java.util.regex.Pattern.compile(".* didn’t open securely")), 25)
             picture("https-only")
             assertTrue("The page was asked for without https", "/one" !in requests)
             find(By.text("Open it anyway")).click()

@@ -43,6 +43,9 @@ class Tab(val private: Boolean, var url: String = "", var title: String = "") {
 
     class Upgrade(val from: String, val to: String) {
         val at = SystemClock.elapsedRealtime()
+
+        /** The site sent a page over https. */
+        var answered = false
     }
 
     /** Shown above the address bar after a tab changed engines. */
