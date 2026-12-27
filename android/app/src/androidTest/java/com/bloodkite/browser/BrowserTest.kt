@@ -2,6 +2,8 @@ package com.bloodkite.browser
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -61,6 +63,10 @@ class BrowserTest {
             <button onclick="this.textContent='Pressed';fetch('/pressed?yes');setTimeout(()=>fetch('/height?'+this.offsetHeight),500)">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
         "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
         "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
+        "/film" to """<title>Film page</title><style>body{margin:0;height:100vh;background:#fff}video{width:100%}video:fullscreen{width:100%;height:100%}</style>
+            <video id=v src=/red.webm playsinline></video><script>
+            onclick=()=>{if(!document.fullscreenElement){v.play();v.requestFullscreen()}};
+            setInterval(()=>fetch('/state?'+[v.paused?'paused':'playing',document.fullscreenElement?'full':'page',v.currentTime.toFixed(1),innerWidth,innerHeight]),300)</script>""",
         "/cookie" to "<h1 id=h></h1><script>h.textContent=document.title='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
     )
 
@@ -89,6 +95,11 @@ class BrowserTest {
                             asked[path] = Uri.decode(target.substringAfter('?', ""))
                             requests += Uri.decode(target)
                             val body = pages[path]?.let { if ("ADS" in it) it.replace("ADS", "$otherAddress:${server.localPort}") else it }?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
+                            if (path == "/red.webm") {
+                                val film = InstrumentationRegistry.getInstrumentation().context.assets.open("red.webm").use { it.readBytes() }
+                                s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: video/webm\r\nContent-Length: ${film.size}\r\nConnection: close\r\n\r\n".toByteArray() + film)
+                                return@use
+                            }
                             if (path == "/notes.bin") {
                                 s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=notes.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".toByteArray())
                                 return@use
@@ -360,5 +371,48 @@ class BrowserTest {
         find(By.text(java.util.regex.Pattern.compile("5(\\.00)? B · .*")))
         picture("downloads")
         find(By.desc("Back")).click()
+    }
+
+    /** What the film page last said: playing or paused, full or page, and the seconds played. */
+    private fun film() = asked["/state"].orEmpty().split(',').let { Triple(it[0], it.getOrElse(1) { "" }, it.getOrNull(2)?.toFloatOrNull() ?: 0f) }
+
+    /** The film is all red, so it shows if the middle of the screen does. */
+    private fun red(): Boolean {
+        val screen = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot().copy(Bitmap.Config.ARGB_8888, false)
+        val c = screen.getPixel(screen.width / 2, screen.height / 2)
+        return Color.red(c) > 200 && Color.green(c) < 60 && Color.blue(c) < 60
+    }
+
+    private fun filmGoesOn(where: String, fullScreen: Boolean) {
+        val place = if (fullScreen) "full" else "page"
+        until("$where: the film is on the ${if (fullScreen) "whole screen" else "page"}") { film().second == place }
+        val from = film().third
+        until("$where: the film plays") { film().first == "playing" && film().third > from + 1 }
+        if (fullScreen) until("$where: the film shows") { red() }
+        android.util.Log.i("Browser", "$where: ${asked["/state"]}")
+    }
+
+    @Test fun n_videoPlaysOnTheWholeScreen() {
+        open("/film")
+        page("Film page")
+        Thread.sleep(1000)
+        try {
+            device.click(device.displayWidth / 2, device.displayHeight / 2)
+            filmGoesOn("Started", true)
+            picture("film-full")
+            device.setOrientationLeft()
+            Thread.sleep(2000)
+            picture("film-turned")
+            filmGoesOn("Turned", true)
+            device.pressBack()
+            filmGoesOn("Left", false)
+            device.setOrientationNatural()
+            Thread.sleep(2000)
+            filmGoesOn("Turned back", false)
+            picture("film-page")
+        } finally {
+            device.setOrientationNatural()
+            device.unfreezeRotation()
+        }
     }
 }
