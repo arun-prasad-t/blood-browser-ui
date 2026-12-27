@@ -7,6 +7,7 @@ permissions:
   actions: read
 env:
   RUN: 52103503485
+  ANDROID_SERIAL: localhost:5555
 jobs:
   arm:
     runs-on: ubuntu-24.04-arm
