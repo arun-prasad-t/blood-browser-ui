@@ -104,7 +104,14 @@ pub fn run(view: &WebView, world: Option<&str>, script: &str) {
 
 /// Rules that keep pages from loading ads and trackers. Compiled once, then shared by all pages.
 #[derive(Clone, Default)]
-pub struct Blocker(Rc<RefCell<Option<Retained<WKContentRuleList>>>>);
+pub struct Blocker(Rc<RefCell<Rules>>);
+
+#[derive(Default)]
+struct Rules {
+    ready: Option<Retained<WKContentRuleList>>,
+    /// Views that were opened while the rules were still being compiled.
+    waiting: Vec<Retained<WKUserContentController>>,
+}
 
 impl Blocker {
     pub fn new(rules: &str, _: Vec<String>, folder: &Path) -> Self {
@@ -119,7 +126,12 @@ impl Blocker {
                 if let Some(e) = error.as_ref() {
                     eprintln!("The ad blocker's rules don't work: {e}");
                 }
-                *slot.borrow_mut() = Retained::retain(list);
+                let mut rules = slot.borrow_mut();
+                rules.ready = Retained::retain(list);
+                let waiting = std::mem::take(&mut rules.waiting);
+                if let Some(list) = &rules.ready {
+                    waiting.iter().for_each(|m| m.addContentRuleList(list));
+                }
             }
         });
         // SAFETY: called on the main thread, where the answer comes too.
@@ -137,8 +149,10 @@ impl Blocker {
 }
 
 pub fn block(view: &WebView, blocker: &Blocker) {
-    if let Some(list) = &*blocker.0.borrow() {
+    let mut rules = blocker.0.borrow_mut();
+    match &rules.ready {
         // SAFETY: called on the main thread.
-        unsafe { view.manager().addContentRuleList(list) };
+        Some(list) => unsafe { view.manager().addContentRuleList(list) },
+        None => rules.waiting.push(view.manager()),
     }
 }

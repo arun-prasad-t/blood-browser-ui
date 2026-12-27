@@ -5,7 +5,7 @@ use gtk::{
 };
 use javascriptcore_rs_sys::JSCValue;
 use javascriptcore::{Context, Value, ValueExt};
-use std::{ffi::CString, path::Path, ptr, rc::Rc};
+use std::{cell::RefCell, ffi::CString, path::Path, ptr, rc::Rc};
 use webkit2gtk::{
     ffi,
     UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript, UserScriptInjectionTime, SettingsExt, WebViewExt,
@@ -110,7 +110,24 @@ pub fn run(view: &WebView, world: Option<&str>, script: &str) {
 
 /// Rules that keep pages from loading ads and trackers. Compiled once, then shared by all pages.
 #[derive(Clone, Default)]
-pub struct Blocker(Rc<std::cell::Cell<*mut ffi::WebKitUserContentFilter>>);
+pub struct Blocker(Rc<RefCell<Rules>>);
+
+enum Rules {
+    /// Still being compiled. Holds the views that wait for them.
+    Waiting(Vec<UserContentManager>),
+    Ready(*mut ffi::WebKitUserContentFilter),
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self::Waiting(Vec::new())
+    }
+}
+
+fn add(manager: &UserContentManager, filter: *mut ffi::WebKitUserContentFilter) {
+    // SAFETY: the filter is never freed.
+    unsafe { ffi::webkit_user_content_manager_add_filter(manager.to_glib_none().0, filter) };
+}
 
 impl Blocker {
     pub fn new(rules: &str, _: Vec<String>, folder: &Path) -> Self {
@@ -131,11 +148,13 @@ impl Blocker {
 unsafe extern "C" fn saved(store: *mut glib::gobject_ffi::GObject, result: *mut gio::ffi::GAsyncResult, done: glib::ffi::gpointer) {
     // SAFETY: called once, with the pointer from `Blocker::new`.
     unsafe {
-        let done = Box::from_raw(done as *mut Rc<std::cell::Cell<*mut ffi::WebKitUserContentFilter>>);
+        let done = Box::from_raw(done as *mut Rc<RefCell<Rules>>);
         let mut error = ptr::null_mut();
         let filter = ffi::webkit_user_content_filter_store_save_finish(store.cast(), result, &mut error);
         if error.is_null() {
-            done.set(filter);
+            if let Rules::Waiting(managers) = done.replace(Rules::Ready(filter)) {
+                managers.iter().for_each(|m| add(m, filter));
+            }
         } else {
             eprintln!("The ad blocker's rules don't work: {}", glib::translate::from_glib_full::<_, glib::Error>(error));
         }
@@ -143,9 +162,9 @@ unsafe extern "C" fn saved(store: *mut glib::gobject_ffi::GObject, result: *mut 
 }
 
 pub fn block(view: &WebView, blocker: &Blocker) {
-    let filter = blocker.0.get();
-    if let Some(manager) = view.webview().user_content_manager().filter(|_| !filter.is_null()) {
-        // SAFETY: the filter is never freed.
-        unsafe { ffi::webkit_user_content_manager_add_filter(manager.to_glib_none().0, filter) };
+    let Some(manager) = view.webview().user_content_manager() else { return };
+    match &mut *blocker.0.borrow_mut() {
+        Rules::Waiting(managers) => managers.push(manager),
+        Rules::Ready(filter) => add(&manager, *filter),
     }
 }

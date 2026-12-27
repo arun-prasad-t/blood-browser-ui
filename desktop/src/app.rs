@@ -321,6 +321,7 @@ impl App {
         tab.trail.fresh_view();
         tab.loading = false;
         tab.playing = false;
+        tab.reader = false;
         tab.typed = false;
         tab.picture = None;
         tab.process = None;
@@ -574,6 +575,7 @@ impl App {
         if on {
             tab.typed = false;
             tab.playing = false;
+            tab.reader = false;
             return;
         }
         tab.trail.finished();
@@ -601,6 +603,11 @@ impl App {
                     let private = self.index(tab).is_some_and(|i| self.tabs[i].private);
                     self.open(&url, private, false);
                 }
+                FullEvent::Reader { tab, on } => match (self.index(tab), on) {
+                    (Some(i), Some(on)) => self.tabs[i].reader = on,
+                    (_, None) => self.say("There is no article on this page"),
+                    _ => {}
+                },
                 FullEvent::Shortcut(action) => self.todo.push(Do::Shortcut(action)),
                 FullEvent::Scrolled { tab, y } => {
                     if let Some(i) = self.index(tab) {
@@ -842,6 +849,12 @@ impl App {
                 if !self.tab().url.is_empty() && self.sheet.is_none() {
                     let find = &mut self.tab_mut().find;
                     (find.open, find.focus) = (true, true);
+                }
+            }
+            Action::Reader => {
+                let tab = self.tab();
+                if let Some(view) = tab.full().filter(|_| tab.url.starts_with("http")) {
+                    full::reader(view, tab.id, &self.events, &self.colors);
                 }
             }
             Action::Bookmark => {

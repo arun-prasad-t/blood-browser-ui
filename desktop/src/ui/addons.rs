@@ -229,7 +229,7 @@ impl App {
         heading(ui, "Add from Mozilla's catalogue");
         ui.horizontal(|ui| {
             let edit = egui::TextEdit::singleline(&mut self.addons.search.text).hint_text("Search addons.mozilla.org").desired_width(360.0).margin(Margin::symmetric(12, 10));
-            let response = ui.add(edit);
+            let response = Frame::new().stroke(egui::Stroke::new(1.0, c.quiet)).corner_radius(RADIUS).show(ui, |ui| ui.add(edit)).inner;
             let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if button(ui, "Search", true, &c).clicked() || enter {
                 self.addons.find();

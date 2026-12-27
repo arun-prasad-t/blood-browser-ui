@@ -4,6 +4,7 @@ use crate::{
     addons::{Addons, ORIGIN},
     bridge::{self, Blocker},
     shortcuts,
+    theme::Palette,
 };
 use blood_engine::{free_path, safe_name};
 use eframe::egui;
@@ -37,6 +38,8 @@ pub enum FullEvent {
     Found { tab: TabId, current: u32, total: u32 },
     DownloadStarted { tab: TabId, url: String, path: PathBuf, private: bool },
     DownloadDone { url: String, ok: bool },
+    /// Reader view came or went. `None` if the page has no article.
+    Reader { tab: TabId, on: Option<bool> },
 }
 
 #[derive(Clone)]
@@ -194,6 +197,24 @@ pub fn find(view: &WebView, text: &str, backwards: bool, restart: bool) {
     let _ = view.evaluate_script(&format!(
         "dispatchEvent(new CustomEvent('light-browser-find', {{ detail: [{text}, {backwards}, {restart}] }}))"
     ));
+}
+
+/// Shows or leaves reader view. What happened comes back as [`FullEvent::Reader`].
+pub fn reader(view: &WebView, tab: TabId, events: &Events, c: &Palette) {
+    let css = |c: egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    let colors = serde_json::json!({ "surface": css(c.surface), "text": css(c.text), "quiet": css(c.quiet), "line": css(c.line), "accent": css(c.accent) });
+    let script = include_str!("reader.js")
+        .replace("$COLORS", &colors.to_string())
+        .replace("$READABILITY", include_str!("../assets/firefox/Readability.js"));
+    let events = events.clone();
+    let _ = view.evaluate_script_with_callback(&script, move |answer| {
+        let on = match answer.trim_matches('"') {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        };
+        events.send(FullEvent::Reader { tab, on });
+    });
 }
 
 /// Moves the keyboard from the page to our own window.

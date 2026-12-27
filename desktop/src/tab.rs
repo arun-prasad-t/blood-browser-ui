@@ -74,6 +74,8 @@ pub struct Tab {
     /// Text typed into the page since it loaded. Sleeping would lose it.
     pub typed: bool,
     pub playing: bool,
+    /// Reader view covers the page.
+    pub reader: bool,
     pub blocked: u32,
     // Fast mode only.
     pub picture: Option<TextureHandle>,
@@ -108,6 +110,7 @@ impl Tab {
             find: Find::default(),
             typed: false,
             playing: false,
+            reader: false,
             blocked: 0,
             picture: None,
             process: None,

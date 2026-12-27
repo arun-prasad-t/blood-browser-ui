@@ -174,6 +174,11 @@ impl App {
                     self.todo.push(Do::Show(Sheet::Downloads));
                 }
                 self.draw_addon_buttons(ui);
+                let (reads, reading) = (self.tab().full().is_some() && self.tab().url.starts_with("http"), self.tab().reader);
+                let name = if reading { "Leave reader view" } else { "Reader view" };
+                if icon_button(ui, icon::reader(), 40.0, name, if reading { c.accent } else { c.text }, reads).clicked() {
+                    self.todo.push(Do::Shortcut(Action::Reader));
+                }
                 let marked = page && self.store.is_bookmarked(&self.tab().url);
                 let (source, name) = if marked { (icon::bookmarked(), "Remove bookmark") } else { (icon::bookmark(), "Bookmark this page") };
                 if icon_button(ui, source, 40.0, name, if marked { c.accent } else { c.text }, page).clicked() {
