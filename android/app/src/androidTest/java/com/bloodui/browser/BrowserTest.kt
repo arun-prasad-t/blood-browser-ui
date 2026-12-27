@@ -1,0 +1,255 @@
+package com.bloodui.browser
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiObject2
+import androidx.test.uiautomator.Until
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.FixMethodOrder
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.MethodSorters
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.thread
+
+/** Uses the app the way a person does, on pages this test serves itself. */
+@RunWith(AndroidJUnit4::class)
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+class BrowserTest {
+    private val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+    private val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val app get() = context.applicationContext as App
+
+    /** Query strings of the pages asked for, by path. Pages report what happened to them this way. */
+    private val asked = ConcurrentHashMap<String, String>()
+
+    private val pages = mapOf(
+        "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
+        "/two" to "<title>Page two</title><h1>Second page</h1>",
+        "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
+            <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
+            <button onclick="this.textContent='Pressed';fetch('/pressed?yes')">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
+        "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
+        "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
+        "/cookie" to "<title>Cookie page</title><h1 id=h></h1><script>h.textContent='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
+    )
+
+    private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    private val base get() = "http://127.0.0.1:${server.localPort}"
+
+    @Before fun start() {
+        thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val s = runCatching { server.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    runCatching {
+                        s.use {
+                            val reader = s.getInputStream().bufferedReader()
+                            val target = reader.readLine().split(' ')[1]
+                            while (reader.readLine().isNotEmpty()) Unit
+                            val path = target.substringBefore('?')
+                            asked[path] = Uri.decode(target.substringAfter('?', ""))
+                            val body = pages[path]?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
+                            s.getOutputStream().write("HTTP/1.1 ${if (path in pages) "200 OK" else "404 Not Found"}\r\nContent-Type: text/html\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
+                        }
+                    }
+                }
+            }
+        }
+        device.wakeUp()
+        device.executeShellCommand("wm dismiss-keyguard")
+    }
+
+    @After fun stop() = server.close()
+
+    private fun open(path: String) {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(base + path)).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    private fun find(what: BySelector, seconds: Long = 15): UiObject2 {
+        val found = device.wait(Until.findObject(what), seconds * 1000)
+        if (found == null) picture("missing")
+        assertNotNull("Not on the screen: $what", found)
+        return found
+    }
+
+    private fun menu(entry: String) {
+        find(By.desc("Menu")).click()
+        find(By.text(entry)).click()
+    }
+
+    private fun until(what: String, seconds: Int = 20, test: () -> Boolean) {
+        repeat(seconds * 5) { if (test()) return else Thread.sleep(200) }
+        picture("timeout")
+        assertTrue(what, false)
+    }
+
+    private fun picture(name: String) {
+        device.waitForIdle(1000)
+        ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("screencap -p /data/local/tmp/shots/$name.png")).use { it.readBytes() }
+    }
+
+    private fun title() = app.store.history().firstOrNull()?.title
+
+    @Test fun a_fullModeOpensPagesAndGoesBack() {
+        open("/one")
+        find(By.text("First page"))
+        picture("full-page")
+        find(By.text("Go to two")).click()
+        find(By.text("Second page"))
+        device.pressBack()
+        find(By.text("First page"))
+    }
+
+    @Test fun b_findCountsMatches() {
+        open("/one")
+        find(By.text("First page"))
+        menu("Find on this page")
+        find(By.text("Find on this page")).text = "needle"
+        find(By.text("1 of 2"))
+        picture("find")
+        find(By.desc("Next match")).click()
+        find(By.text("2 of 2"))
+        find(By.desc("Close search")).click()
+    }
+
+    @Test fun c_bookmarksAndHistoryListThePage() {
+        open("/two")
+        find(By.text("Second page"))
+        menu("Save")
+        menu("Bookmarks")
+        find(By.text("Page two"))
+        picture("bookmarks")
+        find(By.desc("Back")).click()
+        menu("History")
+        find(By.text("Page two"))
+        picture("history")
+        find(By.desc("Back")).click()
+        picture("menu-closed")
+        find(By.desc("Menu")).click()
+        find(By.text("New private tab"))
+        picture("menu")
+        device.pressBack()
+    }
+
+    @Test fun d_typingSearchesHistory() {
+        open("/one")
+        find(By.text("First page"))
+        find(By.desc("Address bar")).click()
+        find(By.desc("Address bar")).text = "page"
+        find(By.text("Page two"))
+        picture("suggestions")
+        device.pressBack()
+        device.pressBack()
+    }
+
+    @Test fun e_tabsSleepAndWake() {
+        open("/one")
+        find(By.text("First page"))
+        open("/two")
+        find(By.text("Second page"))
+        find(By.desc(java.util.regex.Pattern.compile("\\d+ tabs? open"))).click()
+        find(By.text("Sleep others")).click()
+        find(By.text("Asleep, using almost no memory"))
+        picture("tabs")
+        find(By.text("Page one")).click()
+        find(By.text("First page"))
+    }
+
+    @Test fun f_privateTabsKeepNothing() {
+        open("/cookie")
+        find(By.text("Cookie none"))
+        menu("Reload")
+        find(By.text("Cookie seen=yes"))
+        val before = app.store.history().size
+        menu("New private tab")
+        find(By.text("This tab forgets everything when you close it"))
+        device.pressBack()
+        picture("private")
+        find(By.desc("Address bar")).click()
+        find(By.desc("Address bar")).text = "$base/cookie"
+        device.pressEnter()
+        // Neither the ordinary cookie nor a history entry.
+        find(By.text("Cookie none"))
+        picture("private-page")
+        assertEquals(before, app.store.history().size)
+        find(By.desc("1 tab open")).click()
+        find(By.desc("Close Cookie page")).click()
+        find(By.desc(java.util.regex.Pattern.compile("Your tabs|New tab")), 5)
+    }
+
+    @Test fun g_unknownSitesSaySo() {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://no-such-site.invalid/")).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        find(By.text("No site at no-such-site.invalid"), 30)
+        picture("not-found")
+    }
+
+    @Test fun h_settingsOpen() {
+        menu("Settings")
+        find(By.text("Search with"))
+        picture("settings")
+        find(By.desc("Back")).click()
+    }
+
+    /** Fast pages are pictures, so what happened is read from what the page asks this server for. */
+    @Test fun i_fastModeDrawsTapsTypesAndScrolls() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        open("/form")
+        find(By.text("Form"))
+        asked.clear()
+        menu("Switch to fast mode")
+        val page = find(By.desc("Page in fast mode"))
+        until("The engine loaded the page") { asked.containsKey("/form") }
+        until("It was drawn") { find(By.desc("Page in fast mode")).visibleBounds.height() > 0 && title() == "Form page" }
+        Thread.sleep(3000)
+        picture("fast-page")
+        val box = page.visibleBounds
+        val dp = context.resources.displayMetrics.density
+        // The button is the second control under the heading.
+        device.click(box.left + (100 * dp).toInt(), box.top + (164 * dp).toInt())
+        until("The button was pressed") { asked["/pressed"] == "yes" }
+        device.click(box.left + (100 * dp).toInt(), box.top + (108 * dp).toInt())
+        Thread.sleep(1500)
+        device.executeShellCommand("input text hello")
+        until("The text arrived, got ${asked["/typed"]}") { asked["/typed"] == "hello" }
+        Thread.sleep(1000)
+        picture("fast-typed")
+        device.pressBack()
+        Thread.sleep(500)
+        device.swipe(box.centerX(), box.top + box.height() * 3 / 4, box.centerX(), box.top + box.height() / 4, 10)
+        Thread.sleep(2000)
+        picture("fast-scrolled")
+    }
+
+    @Test fun j_fastModeHandsPasswordsAndVideoOver() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        open("/two")
+        find(By.text("Second page"))
+        app.store.rememberEngine(base, com.bloodui.browser.core.Engine.Fast)
+        open("/video")
+        find(By.text("Play in full mode"), 30)
+        picture("fast-video")
+        find(By.text("Play in full mode")).click()
+        find(By.text("Film"))
+        open("/password")
+        find(By.text(java.util.regex.Pattern.compile("This page asks for a password.*")), 30)
+        find(By.text("Sign in"))
+        picture("fast-password")
+        app.store.forgetEngine("127.0.0.1")
+    }
+}
