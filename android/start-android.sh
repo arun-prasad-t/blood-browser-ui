@@ -22,5 +22,6 @@ for try in 1 2 3; do
     docker logs --tail 20 android
     adb devices
     timeout 10 docker exec android logcat -d -b crash 2>&1 | tail -30
+    sudo dmesg | tail -15
 done
 exit 1
