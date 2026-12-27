@@ -23,7 +23,8 @@ import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.MethodSorters
-import java.net.InetAddress
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
@@ -43,7 +44,7 @@ class BrowserTest {
         "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
         "/two" to "<title>Page two</title><h1>Second page</h1>",
         "/nap" to "<title>Nap page</title><h1>Good morning</h1>",
-        "/ads" to "<title>Page with ads</title><h1>News</h1><script>addEventListener('load',()=>fetch('/loaded'))</script><script src='http://localhost:PORT/ad.js'></script>",
+        "/ads" to "<title>Page with ads</title><h1>News</h1><script>addEventListener('load',()=>fetch('/loaded'))</script><script src='http://ADS/ad.js'></script>",
         "/files" to "<title>Files page</title><a href='/notes.bin' style='font-size:40px'>Get notes</a>",
         "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
             <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
@@ -53,7 +54,10 @@ class BrowserTest {
         "/cookie" to "<title>Cookie page</title><h1 id=h></h1><script>h.textContent='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
     )
 
-    private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    private val server = ServerSocket(0)
+    /** This phone by another address than [base]'s, one that the engines don't treat as local. */
+    private val otherAddress: String = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+        .first { it is Inet4Address && !it.isLoopbackAddress }.hostAddress!!
     private val base get() = "http://127.0.0.1:${server.localPort}"
 
     @Before fun start() {
@@ -68,7 +72,7 @@ class BrowserTest {
                             while (reader.readLine().isNotEmpty()) Unit
                             val path = target.substringBefore('?')
                             asked[path] = Uri.decode(target.substringAfter('?', ""))
-                            val body = pages[path]?.replace("PORT", "${server.localPort}")?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
+                            val body = pages[path]?.replace("ADS", "$otherAddress:${server.localPort}")?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
                             if (path == "/notes.bin") {
                                 s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=notes.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".toByteArray())
                                 return@use
@@ -83,7 +87,10 @@ class BrowserTest {
         device.executeShellCommand("wm dismiss-keyguard")
     }
 
-    @After fun stop() = server.close()
+    @After fun stop() {
+        server.close()
+        app.store.forgetEngine("127.0.0.1")
+    }
 
     private fun open(path: String) {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(base + path)).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -209,6 +216,8 @@ class BrowserTest {
         picture("private")
         find(By.desc("Address bar")).click()
         find(By.desc("Address bar")).text = "$base/cookie"
+        // The key goes to the keyboard's connection, which takes a moment to open.
+        Thread.sleep(1500)
         device.pressEnter()
         // Neither the ordinary cookie nor a history entry.
         find(By.text("Cookie none"))
@@ -278,12 +287,11 @@ class BrowserTest {
         find(By.text(java.util.regex.Pattern.compile("This page asks for a password.*")), 30)
         page("Sign in page")
         picture("fast-password")
-        app.store.forgetEngine("127.0.0.1")
     }
 
     /** Nothing on the real list is on this phone, so the list is swapped for one that names it. */
     private fun adsAreBlocked(engine: Engine) {
-        App::class.java.getDeclaredField("blocklist\$delegate").apply { isAccessible = true }.set(app, lazyOf(Blocklist(sequenceOf("localhost"))))
+        App::class.java.getDeclaredField("blocklist\$delegate").apply { isAccessible = true }.set(app, lazyOf(Blocklist(sequenceOf(otherAddress))))
         app.store.rememberEngine(base, engine)
         for (block in listOf(false, true)) {
             app.store.settings = app.store.settings.copy(blockAds = block)
@@ -292,7 +300,6 @@ class BrowserTest {
             until("The page loaded") { asked.containsKey("/loaded") }
             assertEquals("The ad was asked for", !block, asked.containsKey("/ad.js"))
         }
-        app.store.forgetEngine("127.0.0.1")
     }
 
     @Test fun k_adsAreBlockedInFullMode() = adsAreBlocked(Engine.Full)
@@ -310,7 +317,7 @@ class BrowserTest {
         val box = find(By.clazz("android.webkit.WebView")).visibleBounds
         device.click(box.left + (60 * dp).toInt(), box.top + (30 * dp).toInt())
         find(By.text("Download notes.bin?"))
-        find(By.text("Download")).click()
+        find(By.text(java.util.regex.Pattern.compile("(?i)download"))).click()
         until("The file was asked for") { asked.containsKey("/notes.bin") }
         menu("Downloads")
         find(By.text(java.util.regex.Pattern.compile("5(\\.00)? B · .*")))
