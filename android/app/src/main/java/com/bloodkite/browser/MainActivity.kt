@@ -288,7 +288,7 @@ class MainActivity : Activity(), FullPageActivity {
             return
         }
         typing = false
-        (tabs.selected.page?.view?.parent as? ViewGroup)?.removeAllViews()
+        content.removeAllViews()
         cover.removeAllViews()
         build()
         show()
@@ -443,10 +443,17 @@ class MainActivity : Activity(), FullPageActivity {
             failure != null -> screens.failed(tab, failure)
             else -> tab.page?.view ?: return
         }
-        if (view.parent === content && content.childCount == 1) return
-        content.removeAllViews()
-        (view.parent as? ViewGroup)?.removeView(view)
-        content.addView(view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // A page that is taken off the screen stops its video. One that plays is moved out of view instead.
+        val playing = player?.takeIf { it.playing && it.view !== view }?.view
+        val wanted = listOfNotNull(playing, view)
+        playing?.translationX = AWAY
+        view.translationX = 0f
+        if (List(content.childCount, content::getChildAt) == wanted) return
+        for (i in content.childCount - 1 downTo 0) if (content.getChildAt(i) !== playing) content.removeViewAt(i)
+        for (v in wanted) if (v.parent !== content) {
+            (v.parent as? ViewGroup)?.removeView(v)
+            content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
     }
 
     private fun showNotice() {
@@ -1348,6 +1355,7 @@ class MainActivity : Activity(), FullPageActivity {
     companion object {
         /** Shows the tab that plays. The media notification sends this. */
         const val SHOW_PLAYING = "com.bloodkite.browser.SHOW_PLAYING"
+        private const val AWAY = 100_000f
         private const val FILES = 1
         private const val ROLE = 2
         private val SUGGEST = Any()
