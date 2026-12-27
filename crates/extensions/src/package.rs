@@ -37,6 +37,36 @@ pub fn unpack(bytes: &[u8], to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copies the folder a developer works in. Leaves out hidden files, such as `.git`.
+pub fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    fn step(from: &Path, to: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
+        fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(from).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if name.to_string_lossy().starts_with('.') || name == "node_modules" || kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                step(&entry.path(), &to.join(name), files, bytes)?;
+                continue;
+            }
+            *files += 1;
+            *bytes += entry.metadata().map_or(0, |m| m.len());
+            if *files > MAX_FILES || *bytes > MAX_UNPACKED {
+                return Err("This folder is too big for an extension.".into());
+            }
+            fs::copy(entry.path(), to.join(name)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    if !from.join("manifest.json").is_file() {
+        return Err("This folder isn't an extension: it has no manifest.json.".into());
+    }
+    step(from, to, &mut 0, &mut 0)
+}
+
 /// Makes an add-on from texts, for tests.
 pub fn pack(files: &[(&str, &str)]) -> Vec<u8> {
     use std::io::Write;
@@ -325,6 +355,7 @@ pub fn explain<'a>(permissions: impl IntoIterator<Item = &'a String>) -> Vec<Str
             "history" => "Read and change your history",
             "tabs" => "See the address and title of your tabs",
             "webNavigation" => "See which pages you open",
+            "declarativeNetRequest" | "declarativeNetRequestWithHostAccess" => "Block what pages load",
             "downloads" => "Download files",
             "notifications" => "Show notices",
             "clipboardRead" => "Read what you copied",
@@ -348,8 +379,8 @@ pub fn explain<'a>(permissions: impl IntoIterator<Item = &'a String>) -> Vec<Str
 pub fn missing(manifest: &Manifest) -> Vec<String> {
     let has = |p: &str| manifest.permissions.iter().any(|q| q == p);
     let mut out = Vec::new();
-    if has("webRequestBlocking") || has("webRequest") || has("declarativeNetRequest") || has("declarativeNetRequestWithHostAccess") {
-        out.push("block or change what pages load".to_string());
+    if has("webRequestBlocking") || has("webRequest") {
+        out.push("look at what pages load one by one".to_string());
     }
     for (name, text) in [
         ("cookies", "manage cookies"),

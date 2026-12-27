@@ -8,7 +8,8 @@
   const due = entries.filter((e) => (window.top === window || e.all_frames) && any(e.matches) && !any(e.exclude) && (!e.globs.length || any(e.globs)) && !any(e.exclude_globs));
   if (!due.length) return;
   const run = $RUN;
-  if (!globalThis.browser?.runtime?.id) {
+  // Styles alone need no API.
+  if (due.some((e) => e.i in run) && !globalThis.browser?.runtime?.id) {
     const { browser, call } = ($API)(config, $SEND);
     globalThis.browser = globalThis.chrome = browser;
     globalThis.$HELPERS = { call, sheets: new Map() };

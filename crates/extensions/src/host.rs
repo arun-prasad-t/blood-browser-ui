@@ -1,8 +1,10 @@
-//! Keeps the add-ons, and answers what their scripts ask for.
+//! Keeps the extensions, which the code also calls add-ons, and answers what their scripts ask for.
 
 use crate::{
+    ours::Ours,
     package::{self, best_icon, explain, file_in, missing, texts, Background, ContentScript, Manifest},
     pattern::{is_pattern, Patterns},
+    rules::{self, Rule},
     scripts::{self, Script},
 };
 use base64::prelude::*;
@@ -21,6 +23,7 @@ pub const SCHEME: &str = "moz-extension";
 const IDLE: Duration = Duration::from_secs(30);
 const START_LIMIT: Duration = Duration::from_secs(15);
 const WINDOW: i64 = 1;
+const MOST_RULES: usize = 5000;
 
 /// Which part of an add-on is speaking. The app knows this from where the message came in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,6 +66,8 @@ pub enum Action {
     Notify { title: String, message: String },
     /// Scripts in pages changed: pages that load from now on need the new ones.
     ScriptsChanged,
+    /// What pages must not load changed, for open pages too. See [`Host::rules`].
+    RulesChanged,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -95,7 +100,7 @@ pub struct Platform {
     pub origin: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Saved {
     uuid: String,
     id: String,
@@ -108,9 +113,20 @@ struct Saved {
     /// Events its background page listens to, so that they can wake it.
     #[serde(default)]
     listens: BTreeSet<String>,
-    /// Whether it came from addons.mozilla.org and can be updated from there.
+    /// Made by us and part of the app. It can be turned off, but not removed.
     #[serde(default)]
-    from_store: bool,
+    ours: bool,
+    /// The folder a developer loads it from.
+    #[serde(default)]
+    source: Option<PathBuf>,
+    /// Rules it added by itself, and which of its rule files it uses if not the usual ones.
+    #[serde(default)]
+    rules: Vec<Value>,
+    /// Scripts it registered to stay.
+    #[serde(default)]
+    scripts: BTreeMap<String, Value>,
+    #[serde(default)]
+    rulesets: Option<BTreeSet<String>>,
     /// The folder with its files, which changes with every update.
     folder: String,
 }
@@ -171,6 +187,24 @@ struct Addon {
     /// Tabs it may act on because the person used its button there, until they go elsewhere.
     active_tabs: HashMap<u64, String>,
     waiting: usize,
+    rulesets: Vec<Ruleset>,
+    session_rules: Vec<Value>,
+}
+
+/// A file with rules that the manifest names.
+struct Ruleset {
+    id: String,
+    enabled: bool,
+    rules: Vec<Rule>,
+}
+
+/// What one extension keeps pages from loading.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rules {
+    pub addon: String,
+    /// Holds in private tabs too.
+    pub private: bool,
+    pub list: Vec<Rule>,
 }
 
 struct Endpoint {
@@ -213,7 +247,7 @@ pub struct Offer {
     pub updates: bool,
     /// Whether it wants more than the release before it.
     pub wants_more: bool,
-    pub from_store: bool,
+    pub source: Option<PathBuf>,
     folder: String,
     id: String,
 }
@@ -228,7 +262,9 @@ pub struct Info {
     pub release: String,
     pub enabled: bool,
     pub private: bool,
-    pub from_store: bool,
+    /// Made by us. It can't be removed, only turned off.
+    pub ours: bool,
+    pub source: Option<PathBuf>,
     pub can: Vec<String>,
     pub missing: Vec<String>,
     /// Has a button, and what it looks like for the current tab.
@@ -319,6 +355,14 @@ impl Host {
         let manifest = Manifest::read(&root, &self.platform.language)?;
         let local = fs::read(self.dir.join(format!("{}.storage.json", saved.uuid))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let sync = fs::read(self.dir.join(format!("{}.sync.json", saved.uuid))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let resources = manifest.raw["declarative_net_request"]["rule_resources"].as_array().into_iter().flatten();
+        let rulesets = resources
+            .filter_map(|r| {
+                let text = file_in(&root, r["path"].as_str()?).and_then(|f| fs::read(f).ok())?;
+                let rules = rules::read_all(&serde_json::from_slice(&text).ok()?);
+                Some(Ruleset { id: r["id"].as_str()?.into(), enabled: r["enabled"].as_bool().unwrap_or(true), rules })
+            })
+            .collect();
         let hosts = Patterns::new(manifest.hosts.iter().chain(saved.granted.iter().filter(|p| is_pattern(p))).map(String::as_str));
         Ok(Addon {
             root,
@@ -329,9 +373,11 @@ impl Host {
             menus: Vec::new(),
             alarms: BTreeMap::new(),
             page: Page::Off,
-            registered: BTreeMap::new(),
+            registered: saved.scripts.iter().map(|(id, v)| (id.clone(), (v.clone(), ContentScript::read(v)))).collect(),
             active_tabs: HashMap::new(),
             waiting: 0,
+            rulesets,
+            session_rules: Vec::new(),
             manifest,
             saved,
         })
@@ -375,16 +421,68 @@ impl Host {
 
     // Adding and removing
 
+    /// Puts our own add-ons in place, or their new release. `on` says which run from the start.
+    pub fn provide(&mut self, all: &[Ours], on: impl Fn(&Ours) -> bool) -> io::Result<()> {
+        for (place, o) in all.iter().enumerate() {
+            let id = o.id();
+            let folder = format!("files-{}", o.print());
+            let old = self.find_id(&id);
+            if old.is_some_and(|i| self.addons[i].saved.folder == folder) {
+                continue;
+            }
+            for (name, bytes) in o.files {
+                let path = self.dir.join(&folder).join(name);
+                fs::create_dir_all(path.parent().expect("in a folder"))?;
+                fs::write(path, bytes)?;
+            }
+            let mut saved = old.map_or_else(|| Saved { uuid: uuid(), id, enabled: on(o), private: o.private, ours: true, ..Default::default() }, |i| self.addons[i].saved.clone());
+            saved.folder = folder;
+            let mut addon = self.load(saved).map_err(io::Error::other)?;
+            match old {
+                Some(i) => {
+                    self.stop(i);
+                    addon.storage = std::mem::take(&mut self.addons[i].storage);
+                    self.addons[i] = addon;
+                    self.wake_at_start(i);
+                }
+                None => self.addons.insert(place.min(self.addons.len()), addon),
+            }
+            self.save();
+        }
+        // One that isn't part of the app any more.
+        let known: Vec<_> = all.iter().map(Ours::id).collect();
+        self.addons.retain(|a| !a.saved.ours || known.contains(&a.saved.id));
+        self.drop_old_files();
+        Ok(())
+    }
+
+    fn find_id(&self, id: &str) -> Option<usize> {
+        self.addons.iter().position(|a| a.saved.id == id)
+    }
+
     /// Unpacks an add-on and says what it wants. Nothing runs before [`Host::accept`].
-    pub fn offer(&mut self, bytes: &[u8], from_store: bool) -> Result<Offer, String> {
+    pub fn offer(&mut self, bytes: &[u8]) -> Result<Offer, String> {
+        self.offer_from(None, |to| package::unpack(bytes, to))
+    }
+
+    /// The same for a folder that a developer works in.
+    pub fn offer_folder(&mut self, folder: &Path) -> Result<Offer, String> {
+        self.offer_from(Some(folder.into()), |to| package::copy(folder, to))
+    }
+
+    fn offer_from(&mut self, source: Option<PathBuf>, unpack: impl FnOnce(&Path) -> Result<(), String>) -> Result<Offer, String> {
         let folder = format!("files-{}", uuid());
         let root = self.dir.join(&folder);
-        let manifest = package::unpack(bytes, &root).and_then(|()| Manifest::read(&root, &self.platform.language)).inspect_err(|_| {
+        let manifest = unpack(&root).and_then(|()| Manifest::read(&root, &self.platform.language)).inspect_err(|_| {
             let _ = fs::remove_dir_all(&root);
         })?;
         // One without an id of its own is only ever the same as itself.
         let id = manifest.id.clone().unwrap_or_else(|| format!("{}@local", manifest.name));
         let old = self.addons.iter().find(|a| a.saved.id == id);
+        if old.is_some_and(|a| a.saved.ours) {
+            let _ = fs::remove_dir_all(&root);
+            return Err("Its id belongs to an extension that is part of this browser.".into());
+        }
         let wants = |m: &Manifest| m.permissions.iter().chain(&m.hosts).chain(&script_hosts(m)).cloned().collect::<BTreeSet<_>>();
         let can = explain(&wants(&manifest));
         let wants_more = old.is_none_or(|a| {
@@ -400,7 +498,7 @@ impl Host {
             icon: manifest.icon(64).and_then(|i| file_in(&root, &i)),
             updates: old.is_some(),
             wants_more,
-            from_store,
+            source,
             folder,
             id,
         })
@@ -418,13 +516,10 @@ impl Host {
                 uuid: uuid(),
                 id: offer.id,
                 enabled: true,
-                private: false,
-                granted: BTreeSet::new(),
-                listens: BTreeSet::new(),
-                from_store: offer.from_store,
-                folder: String::new(),
+                ..Default::default()
             },
         };
+        saved.source = offer.source;
         saved.folder = offer.folder;
         let enabled = saved.enabled;
         let mut addon = self.load(saved)?;
@@ -447,12 +542,12 @@ impl Host {
         if enabled {
             self.start_page(i, vec![event("runtime.onInstalled", json!([details]))]);
         }
-        self.actions.push(Action::ScriptsChanged);
+        self.changed();
         Ok(())
     }
 
     pub fn remove(&mut self, uuid: &str) {
-        let Some(i) = self.find(uuid) else { return };
+        let Some(i) = self.find(uuid).filter(|i| !self.addons[*i].saved.ours) else { return };
         self.stop(i);
         self.addons.remove(i);
         self.save();
@@ -460,7 +555,7 @@ impl Host {
         for kind in ["storage", "sync"] {
             let _ = fs::remove_file(self.dir.join(format!("{uuid}.{kind}.json")));
         }
-        self.actions.push(Action::ScriptsChanged);
+        self.changed();
     }
 
     pub fn enable(&mut self, uuid: &str, on: bool) {
@@ -472,14 +567,18 @@ impl Host {
             self.stop(i);
         }
         self.save();
-        self.actions.push(Action::ScriptsChanged);
+        self.changed();
     }
 
     pub fn allow_private(&mut self, uuid: &str, on: bool) {
         let Some(i) = self.find(uuid) else { return };
         self.addons[i].saved.private = on;
         self.save();
-        self.actions.push(Action::ScriptsChanged);
+        self.changed();
+    }
+
+    fn changed(&mut self) {
+        self.actions.extend([Action::ScriptsChanged, Action::RulesChanged]);
     }
 
     /// Ends everything of an add-on that runs.
@@ -496,7 +595,7 @@ impl Host {
         a.tab_button.clear();
         a.menus.clear();
         a.alarms.clear();
-        a.registered.clear();
+        a.registered.retain(|id, _| a.saved.scripts.contains_key(id));
         a.active_tabs.clear();
     }
 
@@ -527,7 +626,8 @@ impl Host {
             release: m.release.clone(),
             enabled: a.saved.enabled,
             private: a.saved.private,
-            from_store: a.saved.from_store,
+            ours: a.saved.ours,
+            source: a.saved.source.clone(),
             can: explain(m.permissions.iter().chain(&m.hosts).chain(&script_hosts(m)).chain(&a.saved.granted)),
             missing: missing(m),
             button: m.action.is_some(),
@@ -650,6 +750,75 @@ impl Host {
     pub fn worlds(&self, private: bool) -> Vec<(String, String)> {
         let on = self.addons.iter().filter(|a| a.saved.enabled && (!private || a.saved.private));
         on.map(|a| (a.saved.uuid.clone(), scripts::world_of(&a.saved.uuid))).collect()
+    }
+
+    fn keep_scripts(&mut self, i: usize) {
+        let a = &mut self.addons[i];
+        // Those of `contentScripts.register` have no id of their own, and go with the background page.
+        let lasting = a.registered.iter().filter(|(_, (v, _))| v["id"].is_string() && v["persistAcrossSessions"] != false);
+        a.saved.scripts = lasting.map(|(id, (v, _))| (id.clone(), v.clone())).collect();
+        self.save();
+    }
+
+    /// What pages must not load, by add-on.
+    pub fn rules(&self) -> Vec<Rules> {
+        let one = |a: &Addon| {
+            let used = a.rulesets.iter().filter(|r| a.saved.rulesets.as_ref().map_or(r.enabled, |on| on.contains(&r.id)));
+            let own = a.saved.rules.iter().chain(&a.session_rules).filter_map(|r| Rule::read(r).ok());
+            Rules { addon: a.saved.uuid.clone(), private: a.saved.private, list: used.flat_map(|r| r.rules.iter().cloned()).chain(own).collect() }
+        };
+        self.addons.iter().filter(|a| a.saved.enabled).map(one).filter(|r| !r.list.is_empty()).collect()
+    }
+
+    fn net_request(&mut self, i: usize, what: &str, arg: &Value) -> Answer {
+        if !self.has(i, "declarativeNetRequest") && !self.has(i, "declarativeNetRequestWithHostAccess") {
+            return Err("This add-on needs the permission declarativeNetRequest".into());
+        }
+        let a = &mut self.addons[i];
+        let session = what.contains("Session");
+        match what {
+            "getDynamicRules" | "getSessionRules" => {
+                let ids = arg["ruleIds"].as_array();
+                let list = if session { &a.session_rules } else { &a.saved.rules };
+                return Ok(Value::Array(list.iter().filter(|r| ids.is_none_or(|l| l.contains(&r["id"]))).cloned().collect()).into());
+            }
+            "updateDynamicRules" | "updateSessionRules" => {
+                let gone = arg["removeRuleIds"].as_array().cloned().unwrap_or_default();
+                let list = if session { &a.session_rules } else { &a.saved.rules };
+                let mut list: Vec<_> = list.iter().filter(|r| !gone.contains(&r["id"])).cloned().collect();
+                // All or nothing, as in other browsers.
+                for r in arg["addRules"].as_array().into_iter().flatten() {
+                    let rule = Rule::read(r)?;
+                    if list.iter().any(|o| o["id"] == rule.id) {
+                        return Err(format!("There already is a rule {}", rule.id));
+                    }
+                    list.push(r.clone());
+                }
+                if list.len() > MOST_RULES {
+                    return Err(format!("An extension can't have more than {MOST_RULES} such rules"));
+                }
+                *(if session { &mut a.session_rules } else { &mut a.saved.rules }) = list;
+            }
+            "getEnabledRulesets" => {
+                let on = a.rulesets.iter().filter(|r| a.saved.rulesets.as_ref().map_or(r.enabled, |on| on.contains(&r.id)));
+                return Ok(on.map(|r| Value::from(r.id.clone())).collect::<Value>().into());
+            }
+            "updateEnabledRulesets" => {
+                let (on, off) = (texts(&arg["enableRulesetIds"]), texts(&arg["disableRulesetIds"]));
+                if let Some(id) = on.iter().chain(&off).find(|id| !a.rulesets.iter().any(|r| r.id == **id)) {
+                    return Err(format!("There is no ruleset {id}"));
+                }
+                let mut now = a.saved.rulesets.take().unwrap_or_else(|| a.rulesets.iter().filter(|r| r.enabled).map(|r| r.id.clone()).collect());
+                now.retain(|id| !off.contains(id));
+                now.extend(on);
+                a.saved.rulesets = Some(now);
+            }
+            "isRegexSupported" => return Ok(json!({ "isSupported": false, "reason": "syntaxError" }).into()),
+            _ => return Err(format!("declarativeNetRequest.{what} isn't available in this browser")),
+        }
+        self.save();
+        self.actions.push(Action::RulesChanged);
+        Ok(Value::Null.into())
     }
 
     // The background page
@@ -1478,6 +1647,7 @@ impl Host {
                     };
                     self.addons[i].registered.insert(id, (whole.clone(), ContentScript::read(&whole)));
                 }
+                self.keep_scripts(i);
                 self.actions.push(Action::ScriptsChanged);
             }
             "scripting.getRegisteredContentScripts" => {
@@ -1488,6 +1658,7 @@ impl Host {
             "scripting.unregisterContentScripts" => {
                 let ids = arg(0)["ids"].is_array().then(|| texts(&arg(0)["ids"]));
                 self.addons[i].registered.retain(|id, _| ids.as_ref().is_some_and(|l| !l.contains(id)));
+                self.keep_scripts(i);
                 self.actions.push(Action::ScriptsChanged);
             }
             "contentScripts.register" => {
@@ -1626,6 +1797,9 @@ impl Host {
             }
 
             _ => {
+                if let Some(what) = method.strip_prefix("declarativeNetRequest.") {
+                    return self.net_request(i, what, &arg(0));
+                }
                 if let Some(what) = method.strip_prefix("action.") {
                     return self.button(i, what, arg(0)).map(Now::Value);
                 }
@@ -1933,7 +2107,7 @@ mod tests {
         fn new(name: &str) -> (Self, String) {
             let mut host = Host::open(dir(name), platform()).unwrap();
             let files = [("manifest.json", MANIFEST), ("b.js", ""), ("c.js", "hi"), ("p.html", "<!doctype html><html><head><title>x"), ("open/a.txt", "a")];
-            let offer = host.offer(&package::pack(&files), false).unwrap();
+            let offer = host.offer(&package::pack(&files)).unwrap();
             assert_eq!(offer.can, ["Read and change everything on site.test"]);
             host.accept(offer).unwrap();
             let uuid = host.list()[0].uuid.clone();
@@ -2065,7 +2239,7 @@ mod tests {
         let poll = r.call(&u, Kind::Content, Some(1), "c", "poll", json!([]));
         r.call(&u, Kind::Background, None, "bg", "storage.set", json!(["local", { "a": 1 }]));
         assert_eq!(r.replies[&poll]["v"][0]["args"], json!([{ "a": { "newValue": 1 } }, "local"]));
-        let offer = r.host.offer(&package::pack(&[("manifest.json", &MANIFEST.replace("\"1\"", "\"2\""))]), false).unwrap();
+        let offer = r.host.offer(&package::pack(&[("manifest.json", &MANIFEST.replace("\"1\"", "\"2\""))])).unwrap();
         assert!(offer.updates && !offer.wants_more);
         r.host.accept(offer).unwrap();
         let folder = r.host.dir.clone();
@@ -2078,4 +2252,43 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
 
+
+    #[test]
+    fn rules_and_lasting_scripts_survive_a_restart() {
+        let place = dir("rules");
+        let work = place.join("work");
+        fs::create_dir_all(work.join(".git")).unwrap();
+        fs::write(work.join(".git/x"), "").unwrap();
+        fs::write(work.join("r.json"), r#"[{"id": 1, "action": {"type": "block"}, "condition": {"requestDomains": ["ads.test"]}}]"#).unwrap();
+        fs::write(
+            work.join("manifest.json"),
+            r#"{"manifest_version": 3, "name": "R", "version": "1", "permissions": ["declarativeNetRequest", "scripting"], "action": {},
+                "declarative_net_request": {"rule_resources": [{"id": "a", "enabled": true, "path": "r.json"}]}}"#,
+        )
+        .unwrap();
+        let mut host = Host::open(place.join("kept"), platform()).unwrap();
+        let offer = host.offer_folder(&work).unwrap();
+        assert!(offer.can == ["Block what pages load"] && offer.missing.is_empty());
+        host.accept(offer).unwrap();
+        let info = host.list()[0].clone();
+        assert!(!info.root.join(".git").exists() && info.source == Some(work));
+        let mut r = Rig { host, replies: HashMap::new(), others: Vec::new(), next: 0 };
+        let blocked = |h: &Host, host: &str| h.rules().first().map_or(Vec::new(), |r| rules::patterns(&r.list, host));
+        assert_eq!(blocked(&r.host, "a.test").len(), 2);
+
+        let allow = json!([{ "addRules": [{ "id": 1, "action": { "type": "allowAllRequests" }, "condition": { "requestDomains": ["a.test"] } }] }]);
+        r.others.clear();
+        let n = r.call(&info.uuid, Kind::Popup, None, "p", "declarativeNetRequest.updateDynamicRules", allow.clone());
+        assert!(r.replies[&n].get("x").is_none() && r.others.contains(&Action::RulesChanged));
+        let n = r.call(&info.uuid, Kind::Popup, None, "p", "declarativeNetRequest.updateDynamicRules", allow);
+        assert!(r.replies[&n]["x"].as_str().unwrap().contains("already"));
+        r.call(&info.uuid, Kind::Popup, None, "p", "scripting.registerContentScripts", json!([[{ "id": "s", "js": ["s.js"], "matches": ["<all_urls>"] }]]));
+
+        let mut host = Host::open(place.join("kept"), platform()).unwrap();
+        assert!(blocked(&host, "a.test").is_empty() && blocked(&host, "b.test").len() == 2);
+        assert_eq!(host.scripts(false).len(), 1);
+        host.enable(&info.uuid, false);
+        assert!(host.rules().is_empty());
+        fs::remove_dir_all(place).unwrap();
+    }
 }

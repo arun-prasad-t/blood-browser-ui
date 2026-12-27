@@ -335,6 +335,12 @@
     if (allowed.has('history')) browser.history = { ...remote('history', ['search', 'addUrl', 'deleteUrl', 'getVisits']), onVisited: never(), onVisitRemoved: never(), onTitleChanged: never() };
     if (allowed.has('bookmarks')) browser.bookmarks = { ...remote('bookmarks', ['search', 'getTree', 'get', 'getChildren', 'getRecent', 'create', 'remove']), onCreated: never(), onRemoved: never(), onChanged: never(), onMoved: never() };
     if (allowed.has('downloads')) browser.downloads = { download: both((details) => call('downloads.download', details)), onCreated: never(), onChanged: never(), onErased: never() };
+    if (allowed.has('declarativeNetRequest') || allowed.has('declarativeNetRequestWithHostAccess')) {
+      browser.declarativeNetRequest = {
+        ...remote('declarativeNetRequest', ['updateDynamicRules', 'getDynamicRules', 'updateSessionRules', 'getSessionRules', 'updateEnabledRulesets', 'getEnabledRulesets', 'isRegexSupported']),
+        DYNAMIC_RULESET_ID: '_dynamic', SESSION_RULESET_ID: '_session', MAX_NUMBER_OF_DYNAMIC_RULES: 5000, MAX_NUMBER_OF_SESSION_RULES: 5000,
+      };
+    }
     if (allowed.has('webRequest')) {
       const names = ['onBeforeRequest', 'onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived', 'onAuthRequired', 'onResponseStarted', 'onBeforeRedirect', 'onCompleted', 'onErrorOccurred'];
       const options = () => ({ BLOCKING: 'blocking', REQUESTHEADERS: 'requestHeaders', RESPONSEHEADERS: 'responseHeaders', REQUESTBODY: 'requestBody' });

@@ -1,0 +1,3 @@
+/* Notices that only inform, or that work the same without an answer. */
+#cookie-notice, #cookie-law-info-bar, #cookieConsent, #cookie-consent, #cookie-banner, #cookiebanner, #gdpr-banner,
+.cookie-notice, .cookie-banner, .cookie-consent, .cookie-bar, .cc-window.cc-banner, .gdpr-banner { display: none !important; }
