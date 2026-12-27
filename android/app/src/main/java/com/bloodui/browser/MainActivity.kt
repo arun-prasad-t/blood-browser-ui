@@ -240,6 +240,9 @@ class MainActivity : Activity(), FullPageActivity {
         val column = kit.column(content.apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f) }, notice.margins(), findBar, progress, bar)
         root = FrameLayout(this).apply {
             setBackgroundColor(colors.frame)
+            // Takes the first focus, which would otherwise go to the address bar and open the keyboard.
+            isFocusableInTouchMode = true
+            defaultFocusHighlightEnabled = false
             addView(column, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(cover, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
