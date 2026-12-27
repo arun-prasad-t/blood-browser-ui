@@ -596,8 +596,8 @@ impl App {
                     }
                     self.say(format!("Downloading {}", file_name(&path)));
                     let id = format!("full-{}-{}", now(), path.display());
-                    let download = Download { id, url, path, received: 0, total: 0, state: DownloadState::Running, at: now() };
-                    let kept = self.store.put_download(download, !private);
+                    let download = Download { id, url, path, received: 0, total: 0, state: DownloadState::Running, at: now(), private };
+                    let kept = self.store.put_download(download);
                     self.keep(kept);
                 }
                 FullEvent::DownloadDone { url, ok } => {
@@ -717,7 +717,7 @@ impl App {
                         Some(true) => DownloadState::Done,
                         Some(false) => DownloadState::Failed,
                     };
-                    let old = self.store.downloads.iter().find(|o| o.id == d.id).map(|o| o.at);
+                    let old = self.store.downloads.iter().find(|o| o.id == d.id).map(|o| (o.at, o.private));
                     let name = file_name(&d.path);
                     match (old, state) {
                         (None, DownloadState::Running) => self.say(format!("Downloading {name}")),
@@ -725,11 +725,17 @@ impl App {
                         (_, DownloadState::Failed) => self.say(format!("{name} didn't download")),
                         _ => {}
                     }
-                    let private = self.tab().private;
-                    let download =
-                        Download { id: d.id, url: d.url, path: d.path, received: d.received, total: d.total, state, at: old.unwrap_or_else(now) };
-                    let kept = self.store.put_download(download, state != DownloadState::Running && !private);
-                    self.keep(kept);
+                    let (at, private) = old.unwrap_or_else(|| (now(), self.tab().private));
+                    let download = Download { id: d.id, url: d.url, path: d.path, received: d.received, total: d.total, state, at, private };
+                    if state == DownloadState::Running && old.is_some() {
+                        // Progress comes many times a second and isn't worth a write.
+                        if let Some(d) = self.store.downloads.iter_mut().find(|o| o.id == download.id) {
+                            *d = download;
+                        }
+                    } else {
+                        let kept = self.store.put_download(download);
+                        self.keep(kept);
+                    }
                 }
                 Event::Crashed { page } => {
                     if let Some(index) = self.tabs.iter().position(|t| t.page() == Some(page)) {
@@ -1069,7 +1075,8 @@ impl App {
 
     fn sleep_idle(&mut self, ctx: &egui::Context) {
         let current = self.current;
-        let can_sleep = |i: usize, t: &Tab| i != current && t.is_awake() && !t.playing && !t.typed && !t.loading;
+        // A private tab would lose its sign-ins.
+        let can_sleep = |i: usize, t: &Tab| i != current && !t.private && t.is_awake() && !t.playing && !t.typed && !t.loading;
         let minutes = self.store.settings.sleep_after_minutes;
         if minutes > 0 {
             let limit = Duration::from_secs(minutes as u64 * 60);

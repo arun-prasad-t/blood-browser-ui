@@ -86,6 +86,9 @@ pub struct Download {
     pub total: u64,
     pub state: DownloadState,
     pub at: u64,
+    /// Started in a private tab, so it's never written to disk.
+    #[serde(skip)]
+    pub private: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -263,19 +266,19 @@ impl Store {
         Ok(!had)
     }
 
-    /// Adds a download, or updates the one with the same id. Private downloads stay in memory.
-    pub fn put_download(&mut self, download: Download, persist: bool) -> io::Result<()> {
+    /// Adds a download, or updates the one with the same id.
+    pub fn put_download(&mut self, download: Download) -> io::Result<()> {
         match self.downloads.iter_mut().find(|d| d.id == download.id) {
             Some(d) => *d = download,
             None => self.downloads.push(download),
         }
         let extra = self.downloads.len().saturating_sub(DOWNLOAD_LIMIT);
         self.downloads.drain(..extra);
-        if persist { self.save_downloads() } else { Ok(()) }
+        self.save_downloads()
     }
 
     pub fn save_downloads(&self) -> io::Result<()> {
-        save(&self.dir, "downloads", &self.downloads)
+        save(&self.dir, "downloads", &self.downloads.iter().filter(|d| !d.private).collect::<Vec<_>>())
     }
 
     pub fn save_settings(&self) -> io::Result<()> {
@@ -317,6 +320,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("browser-core-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn private_downloads_never_reach_the_disk() {
+        let dir = temp("private");
+        let mut s = Store::open(&dir).unwrap();
+        let file = |id: &str, private| Download {
+            id: id.into(),
+            url: format!("https://{id}.example/"),
+            path: id.into(),
+            received: 1,
+            total: 1,
+            state: DownloadState::Done,
+            at: 1,
+            private,
+        };
+        s.put_download(file("secret", true)).unwrap();
+        s.put_download(file("open", false)).unwrap();
+        assert_eq!(s.downloads.len(), 2);
+        assert!(!fs::read_to_string(dir.join("downloads.json")).unwrap().contains("secret"));
+        assert_eq!(Store::open(&dir).unwrap().downloads, [file("open", false)]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

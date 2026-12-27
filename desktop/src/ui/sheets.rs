@@ -18,7 +18,7 @@ impl App {
                 ui.set_width((area.width() - 64.0).min(980.0));
                 ui.horizontal(|ui| {
                     let title = match sheet {
-                        Sheet::Tabs => format!("Your tabs are using {}", megabytes(self.sample.total())),
+                        Sheet::Tabs => format!("The browser is using {}", megabytes(self.sample.total())),
                         Sheet::Bookmarks => "Bookmarks".into(),
                         Sheet::History => "History".into(),
                         Sheet::Downloads => "Downloads".into(),
@@ -122,8 +122,9 @@ impl App {
     fn draw_filter(&mut self, ui: &mut Ui, hint: &str) -> String {
         ui.add_space(12.0);
         let c = self.colors;
-        egui::Frame::new().fill(c.frame).corner_radius(RADIUS).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.filter).frame(egui::Frame::NONE).hint_text(hint).desired_width(360.0));
+        egui::Frame::new().fill(c.frame).corner_radius(RADIUS).inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
+            let edit = egui::TextEdit::singleline(&mut self.filter).frame(egui::Frame::NONE).hint_text(hint).desired_width(360.0);
+            ui.add(edit.min_size(vec2(0.0, 32.0)).align(egui::Align2::LEFT_CENTER));
         });
         ui.add_space(8.0);
         self.filter.to_lowercase()
