@@ -1,5 +1,6 @@
 package com.bloodkite.browser
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -88,6 +89,7 @@ class MediaService : Service() {
         if (Build.VERSION.SDK_INT >= 29) startForeground(ID, shown, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) else startForeground(ID, shown)
     }
 
+    @SuppressLint("NotificationPermission") // Android shows media notifications without asking.
     private fun update() {
         val media = now ?: return
         session.setMetadata(MediaMetadata.Builder()
