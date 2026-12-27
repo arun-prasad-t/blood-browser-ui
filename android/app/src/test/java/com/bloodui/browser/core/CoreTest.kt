@@ -1,0 +1,111 @@
+package com.bloodui.browser.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class CoreTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    private fun open(text: String) = Address.resolve(text, SearchEngine.DuckDuckGo)!!
+
+    // The address cases are the ones in crates/core/src/address.rs, so that both apps behave alike.
+
+    @Test fun addressesOpen() {
+        assertEquals("https://example.com/", open("example.com"))
+        assertEquals("https://example.com/a?b=c", open(" example.com/a?b=c "))
+        assertEquals("http://example.com/", open("http://example.com"))
+        assertEquals("http://localhost:8080/x", open("localhost:8080/x"))
+        assertEquals("http://192.168.1.1/", open("192.168.1.1"))
+        assertEquals("http://[::1]:3000/", open("[::1]:3000"))
+        assertEquals("https://example.com:8443/", open("example.com:8443"))
+    }
+
+    @Test fun everythingElseIsSearched() {
+        for (text in listOf("rust", "what is 3.5", "3.5", "42", "a@b.com", "node.js tutorial", "foo:bar", "e.g",
+            "javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,x", "vbscript:x", "file:///etc/hosts")) {
+            assertTrue("$text -> ${open(text)}", open(text).startsWith("https://duckduckgo.com/?q="))
+        }
+        assertNull(Address.resolve("  ", SearchEngine.Google))
+        assertEquals("https://www.google.com/search?q=a%26b+c", SearchEngine.Google.searchUrl("a&b c"))
+    }
+
+    @Test fun hosts() {
+        assertEquals("example.com", Address.site("https://www.example.com/x"))
+        assertNull(Address.site("about:blank"))
+        assertEquals("evil.test", Address.host("https://bank.example@evil.test/"))
+        assertEquals("localhost:81", Address.display("http://localhost:81/"))
+        assertEquals("harbouralmanac.example", Address.nearMiss("harbouralmanc.example", listOf("other.example", "harbouralmanac.example")))
+        assertNull(Address.nearMiss("harbour.example", listOf("bakery.example")))
+    }
+
+    @Test fun blocksHostsAndSubdomainsOnly() {
+        val list = Blocklist(sequenceOf("# comment", "doubleclick.net", ""))
+        assertTrue(list.blocks("doubleclick.net") && list.blocks("ad.x.doubleclick.net"))
+        assertFalse(list.blocks("notdoubleclick.net") || list.blocks("example.com") || list.blocks("net"))
+    }
+
+    @Test fun engineChoiceIsRememberedPerSite() {
+        val store = Store(folder.root)
+        assertEquals(Engine.Full, store.engineFor("https://example.com/"))
+        store.rememberEngine("https://www.example.com/a", Engine.Fast)
+        assertEquals(Engine.Fast, store.engineFor("http://example.com/b"))
+        store.settings = store.settings.copy(defaultEngine = Engine.Fast)
+        store.rememberEngine("https://video.example/", Engine.Full)
+        store.flush()
+        val again = Store(folder.root)
+        assertEquals(Engine.Full, again.engineFor("https://video.example/x"))
+        assertEquals(Engine.Fast, again.engineFor("https://unknown.example/"))
+        assertEquals(Engine.Full, again.engineFor("about:blank"))
+        again.forgetEngine("video.example")
+        assertEquals(Engine.Fast, again.engineFor("https://video.example/x"))
+    }
+
+    @Test fun historyBookmarksAndTabsSurviveARestart() {
+        var time = 1L
+        val store = Store(folder.root) { time++ }
+        store.visit("https://a.example/", "")
+        store.visit("https://b.example/", "B")
+        store.visit("https://a.example/", "A")
+        store.visit("about:blank", "no")
+        assertTrue(store.toggleBookmark("https://c.example/", ""))
+        store.saveTabs(listOf(SavedTab("https://a.example/", "A", Engine.Fast, 5), SavedTab("", "", null, 6)), 1)
+        store.flush()
+        val again = Store(folder.root)
+        assertEquals(listOf("https://a.example/", "https://b.example/"), again.history().map { it.url })
+        assertEquals(2, again.history()[0].count)
+        assertEquals("c.example", again.bookmarks.single().title)
+        assertEquals(1, again.loadTabs().second)
+        assertEquals(listOf(Engine.Fast, null), again.loadTabs().first.map { it.engine })
+        assertFalse(again.toggleBookmark("https://c.example/", ""))
+    }
+
+    @Test fun historyCanBeTurnedOff() {
+        val store = Store(folder.root)
+        store.settings = store.settings.copy(keepHistory = false)
+        store.visit("https://a.example/", "A")
+        assertTrue(store.history().isEmpty())
+    }
+
+    @Test fun damagedFilesDoNotStopTheApp() {
+        folder.newFile("history.json").writeText("[{\"url\":1")
+        folder.newFile("settings.json").writeText("{\"theme\":\"Purple\",\"awakeTabs\":7}")
+        val store = Store(folder.root)
+        assertEquals(Theme.System to 7, store.settings.theme to store.settings.awakeTabs)
+        assertTrue(store.history().isEmpty())
+    }
+
+    @Test fun suggestionsPutMatchingSitesFirst() {
+        val store = Store(folder.root)
+        store.visit("https://news.example/about-tide", "About tide")
+        store.visit("https://tides.example/", "Times")
+        store.toggleBookmark("https://kitchen.example/", "Tidying")
+        assertEquals(listOf("https://tides.example/", "https://kitchen.example/", "https://news.example/about-tide"),
+            store.suggest("tid", 5).map { it.url })
+        assertTrue(store.suggest(" ", 5).isEmpty())
+    }
+}

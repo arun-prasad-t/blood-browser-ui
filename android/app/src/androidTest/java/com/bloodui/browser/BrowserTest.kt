@@ -1,0 +1,364 @@
+package com.bloodui.browser
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiObject2
+import androidx.test.uiautomator.Until
+import com.bloodui.browser.core.Blocklist
+import com.bloodui.browser.core.Engine
+import com.bloodui.browser.page.FastView
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.FixMethodOrder
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.MethodSorters
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.thread
+
+/** Uses the app the way a person does, on pages this test serves itself. */
+@RunWith(AndroidJUnit4::class)
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+class BrowserTest {
+    private val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+    private val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val app get() = context.applicationContext as App
+
+    /** Query strings of the pages asked for, by path. Pages report what happened to them this way. */
+    private val asked = ConcurrentHashMap<String, String>()
+
+    /** Everything asked for, as it came. Requests sent right after each other can arrive in another order. */
+    private val requests = CopyOnWriteArrayList<String>()
+
+    private val pages = mapOf(
+        "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
+        "/two" to "<title>Page two</title><h1>Second page</h1>",
+        "/nap" to "<title>Nap page</title><h1>Good morning</h1>",
+        "/ads" to "<title>Page with ads</title><h1>News</h1><script>addEventListener('load',()=>fetch('/loaded'))</script><script src='http://ADS/ad.js'></script>",
+        "/files" to "<title>Files page</title><a href='/notes.bin' style='font-size:40px'>Get notes</a>",
+        "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
+            <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
+            <button onclick="this.textContent='Pressed';fetch('/pressed?yes');setTimeout(()=>fetch('/height?'+this.offsetHeight),500)">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
+        "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
+        "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
+        "/cookie" to "<title>Cookie page</title><h1 id=h></h1><script>h.textContent='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
+    )
+
+    private val server = ServerSocket(0)
+    /** This phone by another address than [base]'s, one that the engines don't treat as local. */
+    private val otherAddress: String by lazy {
+        fun address() = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }?.hostAddress
+        // An emulator that has just started isn't on its network yet.
+        until("The phone is on a network", 60) { address() != null }
+        address()!!
+    }
+    private val base get() = "http://127.0.0.1:${server.localPort}"
+
+    @Before fun start() {
+        thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val s = runCatching { server.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    runCatching {
+                        s.use {
+                            val reader = s.getInputStream().bufferedReader()
+                            val target = reader.readLine().split(' ')[1]
+                            while (reader.readLine().isNotEmpty()) Unit
+                            val path = target.substringBefore('?')
+                            asked[path] = Uri.decode(target.substringAfter('?', ""))
+                            requests += Uri.decode(target)
+                            val body = pages[path]?.let { if ("ADS" in it) it.replace("ADS", "$otherAddress:${server.localPort}") else it }?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
+                            if (path == "/notes.bin") {
+                                s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=notes.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".toByteArray())
+                                return@use
+                            }
+                            s.getOutputStream().write("HTTP/1.1 ${if (path in pages) "200 OK" else "404 Not Found"}\r\nContent-Type: text/html\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
+                        }
+                    }
+                }
+            }
+        }
+        device.wakeUp()
+        device.executeShellCommand("wm dismiss-keyguard")
+    }
+
+    @After fun stop() {
+        server.close()
+        app.store.forgetEngine("127.0.0.1")
+    }
+
+    private fun open(path: String) {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(base + path)).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    private fun find(what: BySelector, seconds: Long = 15): UiObject2 {
+        val found = device.wait(Until.findObject(what), seconds * 1000)
+        if (found == null) explain("missing-${++missing}", "$what")
+        assertNotNull("Not on the screen: $what", found)
+        return found
+    }
+
+    /** Waits for a page by its title. What's on the page isn't always told to tests, though it can be seen. */
+    private fun page(title: String) = find(By.clazz("android.webkit.WebView").text(title))
+
+    private fun menu(entry: String) {
+        find(By.desc("Menu")).click()
+        // An emulator that has just started can take over half a second for a tap, which makes it a long press.
+        if (device.wait(Until.hasObject(By.text(entry)), 5000) != true) {
+            android.util.Log.w("Browser", "The menu didn't open, pressing it again")
+            find(By.desc("Menu")).click()
+        }
+        find(By.text(entry)).click()
+    }
+
+    private fun until(what: String, seconds: Int = 20, test: () -> Boolean) {
+        repeat(seconds * 5) { if (test()) return else Thread.sleep(200) }
+        explain("timeout", what)
+        assertTrue(what, false)
+    }
+
+    /** Shows in the log what was on the screen when something wasn't. */
+    private fun explain(name: String, wanted: String) {
+        picture(name)
+        val screen = java.io.ByteArrayOutputStream().also(device::dumpWindowHierarchy).toString()
+        val words = Regex("(?:text|content-desc|class)=\"([^\"]+)\"").findAll(screen).map { it.groupValues[1].removePrefix("android.") }
+        android.util.Log.e("Browser", "$wanted. Asked for: $requests")
+        words.joinToString(" | ").chunked(900).forEach { android.util.Log.e("Browser", it) }
+    }
+
+    private fun picture(name: String) {
+        device.waitForIdle(1000)
+        ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("screencap -p /data/local/tmp/shots/$name.png")).use { it.readBytes() }
+    }
+
+    private companion object {
+        var missing = 0
+    }
+
+    /** Asks the fast page on the screen, on the app's own thread. */
+    private fun fast(ask: (FastView) -> Boolean): Boolean {
+        var answer = false
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            fun look(view: View): FastView? = view as? FastView ?: (view as? ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { look(g.getChildAt(it)) } }
+            answer = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                .firstNotNullOfOrNull { look(it.window.decorView) }?.let(ask) ?: false
+        }
+        return answer
+    }
+
+    @Test fun a_fullModeOpensPagesAndGoesBack() {
+        open("/one")
+        page("Page one")
+        picture("full-page")
+        find(By.text("Go to two")).click()
+        page("Page two")
+        device.pressBack()
+        page("Page one")
+    }
+
+    @Test fun b_findCountsMatches() {
+        open("/one")
+        page("Page one")
+        menu("Find on this page")
+        // The menu, on its way out, has an entry with the same words.
+        find(By.clazz("android.widget.EditText").text("Find on this page")).text = "needle"
+        find(By.text("1 of 2"))
+        picture("find")
+        find(By.desc("Next match")).click()
+        find(By.text("2 of 2"))
+        find(By.desc("Close search")).click()
+    }
+
+    @Test fun c_bookmarksAndHistoryListThePage() {
+        open("/two")
+        page("Page two")
+        menu("Save")
+        menu("Bookmarks")
+        find(By.text("Page two"))
+        picture("bookmarks")
+        find(By.desc("Back")).click()
+        menu("History")
+        find(By.text("Page two"))
+        picture("history")
+        find(By.desc("Back")).click()
+        picture("menu-closed")
+        find(By.desc("Menu")).click()
+        find(By.text("New private tab"))
+        picture("menu")
+        device.pressBack()
+    }
+
+    @Test fun d_typingSearchesHistory() {
+        open("/one")
+        page("Page one")
+        find(By.desc("Address bar")).click()
+        find(By.desc("Address bar")).text = "page"
+        find(By.text("Page two"))
+        picture("suggestions")
+        device.pressBack()
+        device.pressBack()
+    }
+
+    @Test fun e_tabsSleepAndWake() {
+        open("/nap")
+        page("Nap page")
+        open("/two")
+        page("Page two")
+        find(By.desc(java.util.regex.Pattern.compile("\\d+ tabs? open"))).click()
+        find(By.text("Sleep others")).click()
+        find(By.text("Asleep, using almost no memory"))
+        picture("tabs")
+        find(By.text("Nap page")).click()
+        page("Nap page")
+    }
+
+    @Test fun f_privateTabsKeepNothing() {
+        assumeTrue("This WebView is too old for private tabs", com.bloodui.browser.page.FullPage.privateTabsSupported())
+        open("/cookie")
+        find(By.text("Cookie none"))
+        menu("Reload")
+        find(By.text("Cookie seen=yes"))
+        val before = app.store.history().size
+        menu("New private tab")
+        find(By.text("This tab forgets everything when you close it"))
+        device.pressBack()
+        picture("private")
+        find(By.desc("Address bar")).click()
+        find(By.desc("Address bar")).text = "$base/cookie"
+        // The key goes to the keyboard's connection, which takes a moment to open.
+        Thread.sleep(1500)
+        device.pressEnter()
+        // Neither the ordinary cookie nor a history entry.
+        find(By.text("Cookie none"))
+        picture("private-page")
+        assertEquals(before, app.store.history().size)
+        find(By.desc("1 tab open")).click()
+        find(By.desc("Close Cookie page")).click()
+        find(By.desc(java.util.regex.Pattern.compile("Your tabs|New tab")), 5)
+    }
+
+    @Test fun g_unknownSitesSaySo() {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://no-such-site.invalid/")).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        find(By.text("No site at no-such-site.invalid"), 30)
+        picture("not-found")
+    }
+
+    @Test fun h_settingsOpen() {
+        open("/one")
+        page("Page one")
+        menu("Settings")
+        find(By.text("Search with"))
+        picture("settings")
+        find(By.desc("Back")).click()
+    }
+
+    /** Fast pages are pictures, so what happened is read from what the page asks this server for. */
+    @Test fun i_fastModeDrawsTapsTypesAndScrolls() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        open("/form")
+        page("Form page")
+        asked.clear()
+        val started = SystemClock.elapsedRealtime()
+        fun note(what: String) = android.util.Log.i("Browser", "$what after ${SystemClock.elapsedRealtime() - started} ms")
+        menu("Switch to fast mode")
+        val page = find(By.desc("Page in fast mode"))
+        until("The engine loaded the page") { asked.containsKey("/form") }
+        note("Loaded")
+        until("It was drawn", 60) { fast { it.pictureBytes > 0 } }
+        note("Drawn")
+        picture("fast-page")
+        val box = page.visibleBounds
+        val dp = context.resources.displayMetrics.density
+        // The button is the second control under the heading.
+        device.click(box.left + (100 * dp).toInt(), box.top + (146 * dp).toInt())
+        until("The button was pressed") { asked["/pressed"] == "yes" }
+        device.click(box.left + (100 * dp).toInt(), box.top + (98 * dp).toInt())
+        until("The text box was chosen") { fast { it.editing } }
+        note("Chosen")
+        device.executeShellCommand("input text hello")
+        until("The text arrived") { "/typed?hello" in requests }
+        note("Typed, $requests,")
+        until("The button kept its size, 34 px") { asked["/height"] == "34" }
+        Thread.sleep(1000)
+        picture("fast-typed")
+        device.pressBack()
+        Thread.sleep(500)
+        device.swipe(box.centerX(), box.top + box.height() * 3 / 4, box.centerX(), box.top + box.height() / 4, 10)
+        Thread.sleep(2000)
+        picture("fast-scrolled")
+    }
+
+    @Test fun j_fastModeHandsPasswordsAndVideoOver() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        open("/two")
+        page("Page two")
+        app.store.rememberEngine(base, Engine.Fast)
+        open("/video")
+        find(By.text("Play in full mode"), 30)
+        picture("fast-video")
+        find(By.text("Play in full mode")).click()
+        page("Video page")
+        open("/password")
+        find(By.text(java.util.regex.Pattern.compile("This page asks for a password.*")), 30)
+        page("Sign in page")
+        picture("fast-password")
+    }
+
+    /** Nothing on the real list is on this phone, so the list is swapped for one that names it. */
+    private fun adsAreBlocked(engine: Engine) {
+        App::class.java.getDeclaredField("blocklist\$delegate").apply { isAccessible = true }.set(app, lazyOf(Blocklist(sequenceOf(otherAddress))))
+        app.store.rememberEngine(base, engine)
+        for (block in listOf(false, true)) {
+            app.store.settings = app.store.settings.copy(blockAds = block)
+            asked.clear()
+            open("/ads?$block")
+            until("The page loaded") { asked.containsKey("/loaded") }
+            assertEquals("The ad was asked for", !block, asked.containsKey("/ad.js"))
+        }
+    }
+
+    @Test fun k_adsAreBlockedInFullMode() = adsAreBlocked(Engine.Full)
+
+    @Test fun l_adsAreBlockedInFastMode() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        adsAreBlocked(Engine.Fast)
+    }
+
+    @Test fun m_downloadsAreSavedAndListed() {
+        open("/files")
+        page("Files page")
+        Thread.sleep(1000)
+        val dp = context.resources.displayMetrics.density
+        val box = find(By.clazz("android.webkit.WebView")).visibleBounds
+        device.click(box.left + (60 * dp).toInt(), box.top + (30 * dp).toInt())
+        find(By.text("Download notes.bin?"))
+        find(By.text(java.util.regex.Pattern.compile("(?i)download"))).click()
+        until("The file was asked for") { asked.containsKey("/notes.bin") }
+        menu("Downloads")
+        find(By.text(java.util.regex.Pattern.compile("5(\\.00)? B · .*")))
+        picture("downloads")
+        find(By.desc("Back")).click()
+    }
+}
