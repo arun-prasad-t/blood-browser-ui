@@ -1,4 +1,4 @@
-//! `flitwing --smoke` checks that the engines work on this computer: it loads a page of its
+//! `bloodkite --smoke` checks that the engines work on this computer: it loads a page of its
 //! own in each mode, looks for a word in it, and ends with exit code 0 or 1.
 
 use crate::{

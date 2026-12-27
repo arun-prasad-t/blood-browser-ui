@@ -1230,7 +1230,7 @@ impl App {
             });
         });
         self.pick_colors(ctx);
-        let title = format!("{} - Flitwing", self.tab().name());
+        let title = format!("{} - Bloodkite", self.tab().name());
         if title != self.window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.window_title = title;

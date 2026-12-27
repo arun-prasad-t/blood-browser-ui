@@ -3,10 +3,10 @@ name = "desktop"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Flitwing"
+description = "Bloodkite"
 
 [[bin]]
-name = "flitwing"
+name = "bloodkite"
 path = "src/main.rs"
 
 [dependencies]

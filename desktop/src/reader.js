@@ -1,7 +1,7 @@
 // Shows only the text and pictures of an article, over the page. Run again, it goes away.
 // Says 'on', 'off' or 'none'. Finding the article is Firefox's own code, Readability.
 ((colors) => {
-  const id = 'flitwing-reader';
+  const id = 'bloodkite-reader';
   const old = document.getElementById(id);
   if (old) { old.remove(); return 'off'; }
   const Readability = (() => { const module = {}; $READABILITY; return module.exports; })();

@@ -444,7 +444,7 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         row("Clear browsing data", "History, cookies, saved files, or all of them.", kit.icon(R.drawable.ic_chevron_right)) { on.askClear() }
 
         section("About")
-        row("Flitwing ${on.version()}", "An early test build. Uses the Blood Browser engine by Context.dev (MIT), Lucide icons (ISC) and the Atkinson Hyperlegible Next typeface (OFL).",
+        row("Bloodkite ${on.version()}", "An early test build. Uses the Blood Browser engine by Context.dev (MIT), Lucide icons (ISC) and the Atkinson Hyperlegible Next typeface (OFL).",
             kit.icon(R.drawable.ic_chevron_right)) { on.openScreen { licences() } }
         return screen("Settings", scroll(list))
     }

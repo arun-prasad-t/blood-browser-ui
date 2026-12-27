@@ -1,4 +1,4 @@
-# Flitwing for Android
+# Bloodkite for Android
 
 A browser with two engines. **Full mode** is Android's own WebView. **Fast mode** is
 [Blood Browser](https://github.com/context-dot-dev/blood-browser), built for Android here.
