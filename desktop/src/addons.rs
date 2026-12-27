@@ -50,6 +50,8 @@ pub struct Popup {
     pub bounds: Option<wry::Rect>,
     /// What its page would like to have, in CSS pixels.
     pub size: egui::Vec2,
+    /// Its page has said a size.
+    pub sized: bool,
 }
 
 /// Reachable from the engines' callbacks, which all run on the main thread.
@@ -248,7 +250,7 @@ impl Addons {
 
     pub fn open_popup(&mut self, addon: String, url: String) {
         self.close_popup();
-        self.popup = Some(Popup { addon, url, view: None, bounds: None, size: egui::vec2(360.0, 400.0) });
+        self.popup = Some(Popup { addon, url, view: None, bounds: None, size: egui::vec2(360.0, 400.0), sized: false });
     }
 
     pub fn close_popup(&mut self) {

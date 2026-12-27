@@ -1096,8 +1096,10 @@ impl App {
             }
             Act::PopupSize { addon, width, height } => {
                 if let Some(p) = self.addons.popup.as_mut().filter(|p| p.addon == addon) {
-                    // Only ever grows, since a page can follow its window and shrink with it.
-                    p.size = p.size.max(egui::vec2(width as f32, height as f32)).min(egui::vec2(800.0, 600.0));
+                    let asked = egui::vec2(width as f32, height as f32).clamp(egui::vec2(200.0, 60.0), egui::vec2(800.0, 600.0));
+                    // From then on it only grows, since a page can follow its window and shrink with it.
+                    p.size = if p.sized { p.size.max(asked) } else { asked };
+                    p.sized = true;
                 }
             }
             Act::OpenTab { url, active, reply } => {
