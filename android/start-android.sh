@@ -4,6 +4,10 @@
 # Now and then it stops or hangs while it boots, so it gets three tries.
 set -uo pipefail
 sudo modprobe binder_linux
+# Android 13 looks for one, and on machines without it has stopped with "boringssl-self-check-failed".
+sudo modprobe virtio-rng || true
+lscpu | grep "Model name"
+ls -l /dev/hwrng
 for try in 1 2 3; do
     docker rm -f android >/dev/null 2>&1
     adb disconnect >/dev/null 2>&1
