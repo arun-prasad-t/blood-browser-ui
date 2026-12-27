@@ -170,17 +170,17 @@ class BrowserTest {
 
     @Test fun a_fullModeOpensPagesAndGoesBack() {
         open("/one")
-        find(By.text("First page"))
+        page("Page one")
         picture("full-page")
         find(By.text("Go to two")).click()
-        find(By.text("Second page"))
+        page("Page two")
         device.pressBack()
-        find(By.text("First page"))
+        page("Page one")
     }
 
     @Test fun b_findCountsMatches() {
         open("/one")
-        find(By.text("First page"))
+        page("Page one")
         menu("Find on this page")
         // The menu, on its way out, has an entry with the same words.
         find(By.clazz("android.widget.EditText").text("Find on this page")).text = "needle"
@@ -193,7 +193,7 @@ class BrowserTest {
 
     @Test fun c_bookmarksAndHistoryListThePage() {
         open("/two")
-        find(By.text("Second page"))
+        page("Page two")
         menu("Save")
         menu("Bookmarks")
         find(By.text("Page two"))
@@ -212,7 +212,7 @@ class BrowserTest {
 
     @Test fun d_typingSearchesHistory() {
         open("/one")
-        find(By.text("First page"))
+        page("Page one")
         find(By.desc("Address bar")).click()
         find(By.desc("Address bar")).text = "page"
         find(By.text("Page two"))
