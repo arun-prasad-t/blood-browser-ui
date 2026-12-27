@@ -57,6 +57,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.ProfileStore
 import com.bloodkite.browser.Tab.Notice
+import com.bloodkite.browser.addons.Addon
+import com.bloodkite.browser.addons.Addons
+import com.bloodkite.browser.addons.Offer
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Download
 import com.bloodkite.browser.core.Engine
@@ -80,16 +83,20 @@ import com.bloodkite.browser.ui.SwipeRow
 import com.bloodkite.browser.ui.margins
 import com.bloodkite.browser.ui.weight
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /** The browser's one window: a page, the address bar below it, and whatever screen is open on top. */
-class MainActivity : Activity(), FullPageActivity, Reader.Host {
+class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
     private val app get() = application as App
     val store get() = app.store
     val blood get() = app.blood
+    val addons get() = app.addons
     val tabs by lazy { Tabs(store) }
 
     /** Downloads made in private tabs. They are listed until the app closes, and never saved. */
@@ -132,6 +139,9 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
     /** The article on the screen, if there is one. */
     private var reader: Reader? = null
 
+    /** The pop-up of an extension that is open. */
+    private var popup: Popup? = null
+
     /** Offers to bring a closed tab back, for a few seconds. */
     private var undo: View? = null
 
@@ -148,6 +158,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         blood.onBrowserEvent = com.bloodkite.browser.blood.Blood.Listener(::browserEvent)
         tabs.restore()
         build()
+        addons.app = this
         show()
         if (state == null) handle(intent)
         main.postDelayed(object : Runnable {
@@ -369,11 +380,17 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         // Filling the bar would close the keyboard under someone's fingers.
         if (!typing) {
             fillBar()
-            address.setText(tabs.selected.let { if (it.isStart) "" else Address.display(it.url) })
+            address.setText(tabs.selected.let { if (it.isStart) "" else siteOf(it) })
         }
         val percent = tabs.selected.progress
         progress.progress = percent
         progress.visibility = if (percent < 100) View.VISIBLE else View.INVISIBLE
+    }
+
+    /** What the address bar calls the page of a tab. */
+    private fun siteOf(tab: Tab): String {
+        val addon = if (Addons.isOwn(tab.url)) addons.owner(tab.url) else null
+        return addons.list().find { it.uuid == addon }?.name ?: Address.display(tab.url)
     }
 
     private fun startTyping() {
@@ -513,6 +530,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
 
     fun refreshOverlay() {
         val build = overlays.lastOrNull() ?: return closeAll()
+        if (popup?.screen !== build) closePopup()
         val old = cover.getChildAt(0)
         val at = findScroll(old)?.scrollY ?: 0
         cover.removeAllViews()
@@ -554,6 +572,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
     private fun closeAll() {
         reader = null
         overlays.clear()
+        closePopup()
         sheet = false
         cover.removeAllViews()
         cover.visibility = View.GONE
@@ -604,7 +623,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
 
     // Tabs
 
-    fun engineOf(tab: Tab): Engine = if (!blood.supported) Engine.Full else tab.page?.engine ?: tab.engine ?: store.engineFor(tab.url)
+    fun engineOf(tab: Tab): Engine = if (!blood.supported || Addons.isOwn(tab.url)) Engine.Full else tab.page?.engine ?: tab.engine ?: store.engineFor(tab.url)
 
     fun newTab(private: Boolean) {
         if (private && !FullPage.privateTabsSupported()) {
@@ -648,6 +667,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         }
         stopFind()
         tabs.select(tab)
+        addons.tabsChanged()
         tab.page?.shown()
         if (tab.asleep) wake(tab)
         tabs.tidy()
@@ -681,6 +701,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         val next = tabs.close(tab)
         tab.page?.destroy()
         tab.page = null
+        addons.tabsChanged()
         if (tab.private && tabs.all.none { it.private }) endPrivate()
         if (wasSelected) select(next) else {
             tabs.save()
@@ -772,11 +793,11 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         profiles.allProfileNames.filter { it.startsWith("private-") }.forEach { runCatching { profiles.deleteProfile(it) } }
     }
 
-    private fun makePage(tab: Tab, engine: Engine): Page? {
+    private fun makePage(tab: Tab, engine: Engine, url: String = tab.url): Page? {
         val host = Host(tab)
-        if (engine == Engine.Fast) return FastPage(host, this, blood, { store.settings }, if (tab.private) privateContext else null)
+        if (engine == Engine.Fast) return FastPage(host, this, blood, { store.settings }, if (tab.private) privateContext else null, addons, tab.id, tab.private)
         return try {
-            FullPage(host, this, { store.settings }, app.blocklist, if (tab.private) privateProfile() else null)
+            FullPage(host, this, { store.settings }, addons, tab.id, addons.owner(url), if (tab.private) privateProfile() else null)
         } catch (e: RuntimeException) {
             android.util.Log.e("Browser", "WebView is missing", e)
             toast("Android System WebView is missing or being updated. Try again in a minute.")
@@ -829,7 +850,8 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         if (Address.site(url) != Address.site(tab.url)) tab.engine = null
         tab.failure = null
         tab.notice = null
-        val engine = if (!blood.supported) Engine.Full else tab.engine ?: store.engineFor(url)
+        val own = addons.owner(url)
+        val engine = if (!blood.supported || own != null) Engine.Full else tab.engine ?: store.engineFor(url)
         // Private fast tabs need cookies of their own before the page is made.
         if (engine == Engine.Fast && tab.private && privateContext == null) {
             tab.url = url
@@ -842,9 +864,10 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
             }
             return
         }
-        if (tab.page?.engine != engine) {
+        // Pages of an extension have its rights, so they never share a view with others.
+        if (tab.page?.engine != engine || (tab.page as? FullPage)?.addon != own) {
             tab.page?.destroy()
-            tab.page = makePage(tab, engine)
+            tab.page = makePage(tab, engine, url)
             tab.state = null
         }
         tab.url = url
@@ -932,6 +955,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
 
         override fun onAddress(url: String) {
             if (url == "about:blank" && tab.url.isNotEmpty()) return
+            addons.tabsChanged()
             // Addresses that didn't pass through takesOver: sent forms, and everything in fast mode.
             if (secured(tab, url)) return
             val moved = url != tab.url
@@ -944,7 +968,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
             tab.url = url
             tab.failure = null
             if (!tab.private) {
-                if (moved || lastVisit != url) store.visit(url, tab.title)
+                if ((moved || lastVisit != url) && !Addons.isOwn(url)) store.visit(url, tab.title)
                 lastVisit = url
                 tabs.save()
             }
@@ -959,13 +983,15 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         override fun onTitle(title: String) {
             if (title == tab.title) return
             tab.title = title
-            if (!tab.private) {
+            addons.tabsChanged()
+            if (!tab.private && !Addons.isOwn(tab.url)) {
                 store.setTitle(tab.url, title)
                 tabs.save()
             }
         }
 
         override fun onProgress(percent: Int) {
+            if ((percent < 100) != (tab.progress < 100)) addons.tabsChanged()
             tab.progress = percent
             if (percent == 100) checkReadable()
             if (!current) return
@@ -1047,6 +1073,15 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         }
 
         override fun takesOver(url: String, byGesture: Boolean): Boolean {
+            val from = (tab.page as? FullPage)?.addon
+            if (Addons.isOwn(url)) {
+                // Only an extension leads to its own pages.
+                return from == null || addons.owner(url) != from
+            }
+            if (from != null) {
+                if (Address.isWeb(url)) main.post { if (tab in tabs.all) load(tab, url) }
+                return true
+            }
             if (Address.isWeb(url)) {
                 if (store.settings.httpsOnly && Https.upgrade(url) != null && Address.site(url) !in httpAllowed) {
                     main.post { if (tab in tabs.all) secured(tab, url) }
@@ -1134,7 +1169,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
         tab.page?.ask(Reader.script(this)) { found ->
             if (tab !== tabs.selected || tab.url != url) return@ask
             val article = Article.parse(found) ?: return@ask toast("There’s no article on this page.")
-            val made = Reader(this, article, store, app.blocklist, if (tab.private) privateProfile() else null, this)
+            val made = Reader(this, article, store, addons, if (tab.private) privateProfile() else null, this)
             closeAll()
             reader = made
             openScreen { made.view(kit) }
@@ -1144,6 +1179,149 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
     override fun closeReader() = closeOverlay()
 
     override fun openFromReader(url: String) = go(url)
+
+    // Extensions
+
+    /** [screen] is the sheet that shows it. */
+    private class Popup(val addon: String, val view: WebView, val screen: () -> View) {
+        var width = 0
+        var height = 0
+    }
+
+    private fun openPopup(addon: String, url: String) {
+        closeAll()
+        val name = addons.list().find { it.uuid == addon }?.name.orEmpty()
+        val view = runCatching { addons.view(this, addon, "popup") { link -> if (Address.isWeb(link)) { closeAll(); openTab(link, false) } } }.getOrElse { return toast("$name can’t open here.") }
+        val screen = {
+            (view.parent as? ViewGroup)?.removeView(view)
+            screens.popup(name, view)
+        }
+        popup = Popup(addon, view, screen)
+        overlays += screen
+        sheet = true
+        refreshOverlay()
+        view.loadUrl(url)
+    }
+
+    private fun closePopup() {
+        val open = popup ?: return
+        popup = null
+        (open.view.parent as? ViewGroup)?.removeView(open.view)
+        addons.popupGone(open.addon)
+        // It may be the one that asks for this.
+        main.post { open.view.destroy() }
+    }
+
+    /** In CSS pixels, which are as big as dp here. From the second time on it only grows, since a page can shrink with its window. */
+    private fun sizePopup(width: Int, height: Int) {
+        val open = popup ?: return
+        open.width = maxOf(open.width, width)
+        open.height = maxOf(open.height, height)
+        val room = resources.displayMetrics
+        open.view.layoutParams = open.view.layoutParams?.apply {
+            this.width = kit.dp(open.width.coerceAtLeast(200)).coerceAtMost(room.widthPixels - kit.dp(16))
+            this.height = kit.dp(open.height.coerceAtLeast(60)).coerceAtMost(room.heightPixels * 7 / 10)
+        } ?: return
+    }
+
+    fun pressAddon(addon: Addon) = addons.press(addon)
+
+    fun openOptions(url: String) {
+        closeAll()
+        openTab(url, false)
+    }
+
+    fun openGuide() = openOptions(GUIDE)
+
+    fun chooseAddon() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, ADDON)
+        } catch (_: ActivityNotFoundException) {
+            toast("No app on this phone can choose a file.")
+        }
+    }
+
+    /** Reads an extension and asks about it. */
+    private fun offerAddon(from: Uri) = background.execute {
+        val file = File(cacheDir, "addon.zip")
+        val read = runCatching { (contentResolver.openInputStream(from) ?: throw IOException("The file is gone")).use { i -> file.outputStream().use(i::copyTo) } }
+        main.post {
+            val offer = read.mapCatching { addons.offer(file) }
+            file.delete()
+            offer.onSuccess(::askAddon).onFailure {
+                AlertDialog.Builder(this).setTitle("This can’t be added").setMessage(it.message).setPositiveButton(android.R.string.ok, null).show()
+            }
+        }
+    }
+
+    private fun askAddon(offer: Offer) {
+        val text = listOfNotNull(
+            if (offer.can.isEmpty()) "It asks for no special rights." else "It can:\n" + offer.can.joinToString("\n") { "•  $it" },
+            if (offer.missing.isEmpty()) null else "Parts of it won’t work, because this browser doesn’t let extensions ${offer.missing.joinToString(", ")} yet.",
+            if (offer.updates) null else "We didn’t make it and haven’t checked it. Only add it if you trust where you got it.",
+        ).joinToString("\n\n")
+        fun decide(yes: Boolean) {
+            runCatching { addons.decide(offer, yes) }.onFailure { toast("It wasn’t added: ${it.message}") }
+                .onSuccess { if (yes) toast("Added. Open pages get it when they reload.") }
+            if (overlays.isNotEmpty()) refreshOverlay()
+        }
+        AlertDialog.Builder(this).setTitle(if (offer.updates) "Update ${offer.name} to ${offer.release}?" else "Add ${offer.name}?").setMessage(text)
+            .setPositiveButton(if (offer.updates) "Update" else "Add") { _, _ -> decide(true) }
+            .setNegativeButton(android.R.string.cancel) { _, _ -> decide(false) }.setOnCancelListener { decide(false) }.show()
+    }
+
+    private fun about(tab: Tab) = JSONObject().put("id", tab.id).put("url", tab.url).put("title", tab.title).put("active", tab === tabs.selected)
+        .put("private", tab.private).put("loading", tab.progress < 100).put("asleep", tab.asleep).put("zoom", 1)
+
+    override fun addonTabs() = JSONArray(tabs.all.map(::about))
+
+    private fun openTab(url: String, private: Boolean): Tab {
+        val tab = Tab(private).apply { opener = tabs.selected.takeIf { it.private == private } }
+        tabs.add(tab)
+        select(tab)
+        if (url.isNotEmpty()) load(tab, url)
+        return tab
+    }
+
+    override fun act(action: JSONObject) {
+        val tab = if (action.has("tab")) tabs.all.find { it.id == action.getLong("tab") } ?: return else tabs.selected
+        val addon = action.optString("addon")
+        val url = action.optString("url")
+        when (action.getString("do")) {
+            "run" -> tab.page?.runAddon(addon, if (action.isNull("world")) null else action.getString("world"), action.getString("script"))
+            "scriptsChanged" -> tabs.all.forEach { it.page?.renewAddons() }
+            "rulesChanged" -> tabs.all.forEach { it.page?.rulesChanged() }
+            "openPopup" -> openPopup(addon, url)
+            "closePopup" -> if (popup?.addon == addon) closeOverlay()
+            "popupSize" -> if (popup?.addon == addon) sizePopup(action.getInt("width"), action.getInt("height"))
+            "openTab" -> {
+                // Its own pages keep nothing private, and couldn't be seen by it there.
+                val private = tabs.selected.private && !Addons.isOwn(url)
+                val from = tabs.selected
+                if (url.isNotEmpty() && !Address.isWeb(url)) return
+                closeAll()
+                val made = openTab(url, private)
+                if (!action.getBoolean("active")) select(from)
+                if (!action.isNull("reply")) addons.call("opened", "reply" to action.getLong("reply"), "tab" to about(made))
+            }
+            "loadTab" -> if (Address.isWeb(url)) load(tab, url)
+            "selectTab" -> open(tab)
+            "closeTab" -> closeTab(tab, false)
+            "reloadTab" -> if (tab === tabs.selected) reload() else tab.page?.reload()
+            "stepTab" -> if (action.getInt("by") < 0) tab.page?.back() else tab.page?.forward()
+            "sleepTab" -> if (tab !== tabs.selected) tabs.sleep(tab)
+            "askPermission" -> {
+                fun answer(yes: Boolean) = addons.call("permit", "addon" to addon, "reply" to action.getLong("reply"), "permissions" to action.getJSONArray("permissions"), "yes" to yes)
+                val lines = action.getJSONArray("lines").let { l -> (0 until l.length()).joinToString("\n") { "•  ${l.getString(it)}" } }
+                AlertDialog.Builder(this).setTitle("${action.getString("name")} asks for more").setMessage(lines)
+                    .setPositiveButton("Allow") { _, _ -> answer(true) }
+                    .setNegativeButton("Don’t allow") { _, _ -> answer(false) }.setOnCancelListener { answer(false) }.show()
+            }
+            "notify" -> toast(listOf(action.getString("title"), action.getString("message")).filter { it.isNotEmpty() }.joinToString(": "))
+        }
+    }
 
     // Other things to do with a page
 
@@ -1361,6 +1539,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(request, result, data)
+        if (request == ADDON) data?.data?.takeIf { result == RESULT_OK }?.let(::offerAddon)
         if (request != FILES) return
         val several = data?.clipData?.let { clip -> Array(clip.itemCount) { clip.getItemAt(it).uri } }
         fileAnswer?.onReceiveValue(if (result == RESULT_OK) several ?: WebChromeClient.FileChooserParams.parseResult(result, data) else null)
@@ -1446,6 +1625,8 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
 
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
+        closePopup()
+        addons.app = null
         tabs.all.forEach { it.page?.destroy() }
         if (tabs.all.any { it.private }) endPrivate()
         blood.stop()
@@ -1489,7 +1670,9 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host {
     private companion object {
         const val FILES = 1
         const val ROLE = 2
+        const val ADDON = 3
         const val FROM_HOME = "home"
+        const val GUIDE = "https://github.com/arun-prasad-t/blood-browser-ui/blob/HEAD/docs/extensions.md"
         val SUGGEST = Any()
         val UNDO = Any()
     }

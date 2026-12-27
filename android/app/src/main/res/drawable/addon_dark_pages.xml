@@ -1,0 +1,16 @@
+<!-- extensions/dark-pages/icon.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path
+        android:fillColor="#33305E"
+        android:pathData="M11 0h26a11 11 0 0 1 11 11v26a11 11 0 0 1-11 11h-26a11 11 0 0 1-11-11v-26a11 11 0 0 1 11-11z" />
+    <path
+        android:pathData="M31 29A13 13 0 0 1 19 13a12.5 12.5 0 1 0 12 16z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4" />
+</vector>

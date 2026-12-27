@@ -75,12 +75,4 @@ mod tests {
         assert_eq!(host.list().len(), OURS.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    /// The Android app reads the plain list.
-    #[test]
-    fn both_lists_of_ad_hosts_are_the_same() {
-        let rules: Value = serde_json::from_str(include_str!("../../../extensions/ad-blocker/rules.json")).unwrap();
-        let plain: Vec<_> = include_str!("../../core/data/blocklist.txt").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
-        assert_eq!(rules[0]["condition"]["requestDomains"], serde_json::json!(plain));
-    }
 }

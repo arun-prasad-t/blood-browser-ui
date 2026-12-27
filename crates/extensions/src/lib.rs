@@ -5,6 +5,7 @@
 //! the calls that it makes, and says through [`Action`]s what the app has to do. It never
 //! touches a window or the network, so every app can use it.
 
+pub mod devtools;
 mod host;
 mod ours;
 mod package;
@@ -16,5 +17,5 @@ pub use host::{Action, Host, Info, Kind, MenuItem, Offer, Platform, Resource, Ru
 pub use ours::{Ours, OURS};
 pub use package::pack;
 pub use pattern::Patterns;
-pub use rules::{patterns, webkit, Rule};
+pub use rules::{patterns, webkit, Filter, Rule};
 pub use scripts::Script;

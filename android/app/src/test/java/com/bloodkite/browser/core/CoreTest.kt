@@ -43,12 +43,6 @@ class CoreTest {
         assertNull(Address.nearMiss("harbour.example", listOf("bakery.example")))
     }
 
-    @Test fun blocksHostsAndSubdomainsOnly() {
-        val list = Blocklist(sequenceOf("# comment", "doubleclick.net", ""))
-        assertTrue(list.blocks("doubleclick.net") && list.blocks("ad.x.doubleclick.net"))
-        assertFalse(list.blocks("notdoubleclick.net") || list.blocks("example.com") || list.blocks("net"))
-    }
-
     @Test fun engineChoiceIsRememberedPerSite() {
         val store = Store(folder.root)
         assertEquals(Engine.Full, store.engineFor("https://example.com/"))

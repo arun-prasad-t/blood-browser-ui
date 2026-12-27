@@ -14,6 +14,7 @@ data class Settings(
     val search: SearchEngine = SearchEngine.DuckDuckGo,
     val theme: Theme = Theme.System,
     val defaultEngine: Engine = Engine.Full,
+    /** Only read when the ad blocker is put in place, which is an extension now. */
     val blockAds: Boolean = true,
     /** Ask the search engine for suggestions while typing. Never in private tabs. */
     val searchSuggestions: Boolean = true,

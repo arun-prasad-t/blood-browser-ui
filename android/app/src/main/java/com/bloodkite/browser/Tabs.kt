@@ -10,6 +10,9 @@ import com.bloodkite.browser.page.Failure
 import com.bloodkite.browser.page.Page
 
 class Tab(val private: Boolean, var url: String = "", var title: String = "") {
+    /** Extensions know it by this number, which is never used again. */
+    val id = ++last
+
     /** Null while the tab sleeps or shows the start page. */
     var page: Page? = null
 
@@ -38,6 +41,10 @@ class Tab(val private: Boolean, var url: String = "", var title: String = "") {
 
     val isStart get() = url.isEmpty()
     val asleep get() = page == null && !isStart
+
+    private companion object {
+        var last = 0L
+    }
 
     class Failed(val url: String, val failure: Failure, val detail: String)
 

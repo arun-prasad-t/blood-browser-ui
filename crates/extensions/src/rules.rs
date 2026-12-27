@@ -1,11 +1,14 @@
 //! Rules of `declarativeNetRequest`: what pages must not load.
 //!
 //! The engines check them, not the extension, which is fast and tells the extension nothing about
-//! the pages. They take rules in two forms. WebKit compiles [`webkit`]. The others get a list of
-//! addresses for each page from [`patterns`], which can't tell a picture from a script.
+//! the pages. They take rules in two forms. WebKit compiles [`webkit`]. Others get a list of
+//! addresses for each page from [`patterns`], which can't tell a picture from a script. Android's
+//! engine asks about each address, and [`Filter`] answers.
 
 use crate::package::texts;
+use regex_lite::{Regex, RegexBuilder};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -293,6 +296,85 @@ fn to_wildcards(filter: &str) -> Vec<String> {
     all.iter().map(|a| a.strip_suffix('\0').map_or_else(|| format!("{a}{end}"), String::from)).collect()
 }
 
+/// Answers for one address at a time whether a page may load it. Like [`patterns`], it isn't told
+/// what the address is for.
+#[derive(Default)]
+pub struct Filter {
+    rules: Vec<Rule>,
+    /// Rules that name hosts, by host.
+    by_host: HashMap<String, Vec<usize>>,
+    /// The others, with a part that the address must have, in lower case, so that few reach the
+    /// regular expression.
+    by_url: Vec<(usize, String, Regex)>,
+    /// Those that hold for any address.
+    always: Vec<usize>,
+}
+
+impl Filter {
+    pub fn new(rules: Vec<Rule>) -> Self {
+        let mut f = Self::default();
+        for (i, r) in rules.iter().enumerate() {
+            // Blocking everything on a site because of its pictures is too much.
+            if r.page_hosts().is_some() || (r.kind == Kind::Block && !(r.types.is_empty() && r.not_types.is_empty())) {
+                continue;
+            }
+            match &r.url {
+                None if r.to.is_empty() => f.always.push(i),
+                None => r.to.iter().for_each(|d| f.by_host.entry(d.clone()).or_default().push(i)),
+                Some(url) => {
+                    let part = url.split(['*', '^', '|']).max_by_key(|p| p.len()).unwrap_or("").to_lowercase();
+                    if let Ok(regex) = RegexBuilder::new(&to_regex(url)).case_insensitive(!r.exact_case).build() {
+                        f.by_url.push((i, part, regex));
+                    }
+                }
+            }
+        }
+        f.rules = rules;
+        f
+    }
+
+    /// `page` is the host of the page that asks.
+    pub fn blocks(&self, url: &str, page: &str) -> bool {
+        let Some(host) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase)) else { return false };
+        // The strongest rule wins, and among equals the one that allows.
+        let mut best = (i64::MIN, false);
+        let mut take = |r: &Rule| best = best.max((r.priority, r.kind != Kind::Block));
+        let here = |r: &Rule| (r.on.is_empty() || any_within(page, &r.on)) && !any_within(page, &r.not_on);
+        let own = same_site(&host, page);
+        let mut rest = host.as_str();
+        loop {
+            for r in self.by_host.get(rest).into_iter().flatten().map(|i| &self.rules[*i]) {
+                // Asking a tracker's host while on the tracker's own site is that site's business.
+                let fits = r.kind != Kind::Block || within(page, rest) == (r.third_party == Some(false));
+                if fits && here(r) {
+                    take(r);
+                }
+            }
+            match rest.split_once('.') {
+                Some((_, r)) => rest = r,
+                None => break,
+            }
+        }
+        let small = url.to_lowercase();
+        let by_url = self.by_url.iter().filter(|(_, part, regex)| small.contains(part.as_str()) && regex.is_match(url)).map(|(i, ..)| i);
+        for r in by_url.chain(&self.always).map(|i| &self.rules[*i]) {
+            if r.third_party.is_none_or(|third| third != own) && here(r) {
+                take(r);
+            }
+        }
+        if best.0 == i64::MIN || best.1 {
+            return false;
+        }
+        !self.rules.iter().any(|r| r.priority >= best.0 && r.page_hosts().is_some_and(|l| l.is_empty() || any_within(page, l)))
+    }
+}
+
+/// A guess without the list of public endings: the last two names are the same.
+fn same_site(a: &str, b: &str) -> bool {
+    let site = |h: &str| h.rsplitn(3, '.').take(2).map(String::from).collect::<Vec<_>>();
+    if a.parse::<std::net::Ipv4Addr>().is_ok() || a.contains(':') { a == b } else { site(a) == site(b) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +419,25 @@ mod tests {
         let last = compiled.as_array().unwrap().last().unwrap();
         assert_eq!(last, &json!({ "trigger": { "url-filter": ".*", "if-domain": ["*free.test"] }, "action": { "type": "ignore-previous-rules" } }));
         assert_eq!(compiled[0]["trigger"], json!({ "url-filter": "^[a-z]+://([^/]+\\.)?ads\\.test[:/]", "load-type": ["third-party"] }));
+    }
+
+    #[test]
+    fn single_addresses_are_judged() {
+        let f = Filter::new(vec![
+            rule(json!({ "requestDomains": ["ads.test", "10.0.0.1"] }), "block", 1),
+            rule(json!({ "urlFilter": "/Banner^*.js" }), "block", 1),
+            rule(json!({ "urlFilter": "||cdn.test/banner/good" }), "allow", 1),
+            rule(json!({ "urlFilter": "||count.test^", "domainType": "thirdParty" }), "block", 1),
+            rule(json!({ "urlFilter": "/photo", "resourceTypes": ["image"] }), "block", 1),
+            rule(json!({ "requestDomains": ["free.test"], "resourceTypes": ["main_frame"] }), "allowAllRequests", 2),
+        ]);
+        let hit = |url: &str| f.blocks(url, "www.news.test");
+        assert!(hit("https://x.ads.test/a") && hit("http://10.0.0.1:81/ad.js") && !hit("https://badads.test/"));
+        assert!(hit("https://a.test/banner/1.js") && !hit("https://a.test/banners/1.js"));
+        assert!(!hit("https://cdn.test/banner/good.js") && !hit("https://a.test/photo"));
+        assert!(hit("https://count.test/1") && !f.blocks("https://count.test/1", "www.count.test"));
+        assert!(!f.blocks("https://ads.test/a", "ads.test") && !f.blocks("https://ads.test/a", "m.free.test"));
+        assert!(!hit("data:text/plain,ads.test") && !hit("nonsense"));
     }
 
     #[test]

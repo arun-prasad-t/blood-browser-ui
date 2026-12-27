@@ -13,8 +13,8 @@ android {
         applicationId = "com.bloodui.browser"
         minSdk = 28
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.1.8"
+        versionCode = 9
+        versionName = "0.1.9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -43,9 +43,6 @@ android {
     // from the APK as files named lib*.so, so they must be extracted.
     packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += "**/libblood.so" } }
 
-    // One blocklist for every platform.
-    sourceSets["main"].assets.srcDir("../../crates/core/data")
-
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -55,7 +52,7 @@ android {
 }
 
 dependencies {
-    implementation("androidx.webkit:webkit:1.14.0")
+    implementation("androidx.webkit:webkit:1.18.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
     androidTestImplementation("androidx.test:runner:1.6.2")

@@ -11,8 +11,8 @@ import java.net.URI
 import java.util.Base64
 import kotlin.concurrent.thread
 
-class FilterProxyTest {
-    private val proxy = FilterProxy { it == "ads.example" }
+class ProxyTest {
+    private val proxy = Proxy()
     private val address = URI(proxy.url)
     private val auth = "Proxy-Authorization: Basic ${Base64.getEncoder().encodeToString(address.userInfo.toByteArray())}\r\n"
 
@@ -40,11 +40,6 @@ class FilterProxyTest {
 
     @Test fun refusesAppsWithoutThePassword() {
         assertTrue(ask("GET http://127.0.0.1:${origin.localPort}/ HTTP/1.1\r\n\r\n").startsWith("HTTP/1.1 407"))
-    }
-
-    @Test fun blocksHosts() {
-        assertTrue(ask("CONNECT ads.example:443 HTTP/1.1\r\n$auth\r\n").startsWith("HTTP/1.1 403"))
-        assertTrue(ask("GET http://ads.example/x HTTP/1.1\r\n$auth\r\n").startsWith("HTTP/1.1 403"))
     }
 
     @Test fun forwardsPlainRequestsWithoutThePassword() {

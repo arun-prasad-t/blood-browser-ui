@@ -1,0 +1,14 @@
+[package]
+name = "bloodkite-android"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "bloodkite"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+extensions = { path = "../extensions" }
+jni = { version = "0.21", default-features = false }
+serde_json.workspace = true

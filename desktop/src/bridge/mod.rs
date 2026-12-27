@@ -15,21 +15,15 @@ mod engine;
 #[path = "windows.rs"]
 mod engine;
 
-pub mod devtools;
-
 pub use engine::{run, Blocker};
+pub use extensions::devtools;
 
 /// JavaScript for a function that hands text to the app. It works in every engine that this
 /// computer has: only those behind DevTools give a page the function that this looks for.
 pub fn send() -> Cow<'static, str> {
     match engine::SEND {
         None => devtools::SEND.into(),
-        Some(send) => format!(
-            "(text, addon) => (typeof globalThis['{}' + addon] === 'function' ? ({}) : ({send}))(text, addon)",
-            devtools::BINDING,
-            devtools::SEND
-        )
-        .into(),
+        Some(send) => devtools::send_or(send).into(),
     }
 }
 

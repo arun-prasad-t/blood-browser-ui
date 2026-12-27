@@ -235,7 +235,7 @@ enum Job {
 }
 
 /// An add-on that waits for the person's decision.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Offer {
     pub name: String,
     pub release: String,
