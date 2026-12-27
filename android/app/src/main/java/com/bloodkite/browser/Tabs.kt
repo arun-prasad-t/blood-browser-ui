@@ -50,6 +50,9 @@ class Tab(val private: Boolean, var url: String = "", var title: String = "") {
 
     class Upgrade(val from: String, val to: String) {
         val at = SystemClock.elapsedRealtime()
+
+        /** The site sent a page over https. */
+        var answered = false
     }
 
     /** Shown above the address bar after a tab changed engines. */
@@ -169,12 +172,12 @@ class Tabs(private val store: Store) {
         page.destroy()
     }
 
-    fun sleepOthers() = all.filter { it !== selected }.forEach(::sleep)
+    fun sleepOthers() = all.filter { it !== selected && it.page?.playing != true }.forEach(::sleep)
 
     /** Puts tabs to sleep that weren't used for long, and the oldest past the limit. */
     fun tidy() {
         val s = store.settings
-        val background = all.filter { it !== selected && it.page != null }.sortedBy { it.used }
+        val background = all.filter { it !== selected && it.page != null && it.page?.playing != true }.sortedBy { it.used }
         val before = SystemClock.elapsedRealtime() - s.sleepAfterMinutes * 60_000L
         background.filterIndexed { i, tab ->
             background.size - i > s.awakeTabs - 1 || s.sleepAfterMinutes > 0 && tab.used < before
