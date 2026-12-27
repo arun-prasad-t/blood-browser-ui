@@ -6,7 +6,7 @@ use crate::{
     full::TabId,
     http,
 };
-use browser_core::Store;
+use bloodkite_core::Store;
 use eframe::egui;
 use extensions::{Action, Host, Info, Kind, Offer, Platform, SCHEME};
 use serde_json::{json, Value};
@@ -470,7 +470,7 @@ impl Found {
 /// Bookmarks, history and downloads for add-ons with a permission for them.
 pub fn ask(store: &mut Store, method: &str, args: &[Value]) -> Result<Value, String> {
     let arg = args.first().cloned().unwrap_or_default();
-    let mark = |b: &browser_core::Bookmark| json!({ "id": b.url, "parentId": "unfiled_____", "title": b.title, "url": b.url, "type": "bookmark", "dateAdded": 0 });
+    let mark = |b: &bloodkite_core::Bookmark| json!({ "id": b.url, "parentId": "unfiled_____", "title": b.title, "url": b.url, "type": "bookmark", "dateAdded": 0 });
     let hit = |text: &str, title: &str, url: &str| {
         let hay = format!("{title} {url}").to_lowercase();
         text.to_lowercase().split_whitespace().all(|w| hay.contains(w))
@@ -480,7 +480,7 @@ pub fn ask(store: &mut Store, method: &str, args: &[Value]) -> Result<Value, Str
         "history.search" => {
             let limit = arg["maxResults"].as_u64().unwrap_or(100) as usize;
             // Without a start, Firefox means the last day.
-            let since = arg["startTime"].as_f64().map_or(browser_core::now().saturating_sub(86_400), |ms| (ms / 1000.0) as u64);
+            let since = arg["startTime"].as_f64().map_or(bloodkite_core::now().saturating_sub(86_400), |ms| (ms / 1000.0) as u64);
             let text = arg["text"].as_str().unwrap_or("");
             let found = store.history().filter(|v| v.at >= since && hit(text, &v.title, &v.url)).take(limit);
             Ok(found.map(|v| json!({ "id": v.url, "url": v.url, "title": v.title, "lastVisitTime": v.at * 1000, "visitCount": v.count })).collect())
@@ -496,7 +496,7 @@ pub fn ask(store: &mut Store, method: &str, args: &[Value]) -> Result<Value, Str
         }
         "bookmarks.search" => {
             let text = arg.as_str().or(arg["query"].as_str()).unwrap_or("");
-            let fits = |b: &&browser_core::Bookmark| hit(text, &b.title, &b.url) && arg["url"].as_str().is_none_or(|u| u == b.url);
+            let fits = |b: &&bloodkite_core::Bookmark| hit(text, &b.title, &b.url) && arg["url"].as_str().is_none_or(|u| u == b.url);
             Ok(store.bookmarks.iter().filter(fits).map(mark).collect())
         }
         "bookmarks.getTree" => {
@@ -511,7 +511,7 @@ pub fn ask(store: &mut Store, method: &str, args: &[Value]) -> Result<Value, Str
             if !store.is_bookmarked(url) {
                 saved(store.toggle_bookmark(url, title))?;
             }
-            Ok(mark(&browser_core::Bookmark { url: url.into(), title: title.into() }))
+            Ok(mark(&bloodkite_core::Bookmark { url: url.into(), title: title.into() }))
         }
         "bookmarks.remove" => {
             let url = arg.as_str().unwrap_or("");

@@ -1,8 +1,8 @@
-package com.bloodui.browser.page
+package com.bloodkite.browser.page
 
 import android.os.Bundle
 import android.view.View
-import com.bloodui.browser.core.Engine
+import com.bloodkite.browser.core.Engine
 
 /** Why a fast page can't stay in fast mode. */
 enum class SwitchReason { Password, Media, Crash }

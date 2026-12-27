@@ -1,4 +1,4 @@
-package com.bloodui.browser.page
+package com.bloodkite.browser.page
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -11,10 +11,10 @@ import android.os.Looper
 import android.util.Base64
 import android.widget.EditText
 import android.view.ViewGroup
-import com.bloodui.browser.blood.Blood
-import com.bloodui.browser.core.Address
-import com.bloodui.browser.core.Engine
-import com.bloodui.browser.core.Settings
+import com.bloodkite.browser.blood.Blood
+import com.bloodkite.browser.core.Address
+import com.bloodkite.browser.core.Engine
+import com.bloodkite.browser.core.Settings
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -436,7 +436,7 @@ class FastPage(
 
     private companion object {
         /** What the page calls to say that it changed. */
-        const val TELL = "__bloodUiChanged"
+        const val TELL = "__bloodkiteChanged"
         const val DESKTOP_WIDTH = 980
         const val MAX_WIDTH = 1600f
         const val LOOK_GAP = 120L

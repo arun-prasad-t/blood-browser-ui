@@ -1,4 +1,4 @@
-package com.bloodui.browser.core
+package com.bloodkite.browser.core
 
 /** Ad and tracker hosts. The list itself is `crates/core/data/blocklist.txt`, shared with the desktop app. */
 class Blocklist(lines: Sequence<String>) {

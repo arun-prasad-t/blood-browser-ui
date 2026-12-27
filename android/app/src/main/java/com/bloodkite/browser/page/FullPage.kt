@@ -1,4 +1,4 @@
-package com.bloodui.browser.page
+package com.bloodkite.browser.page
 
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -28,10 +28,10 @@ import android.webkit.WebViewClient
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import com.bloodui.browser.core.Address
-import com.bloodui.browser.core.Blocklist
-import com.bloodui.browser.core.Engine
-import com.bloodui.browser.core.Settings
+import com.bloodkite.browser.core.Address
+import com.bloodkite.browser.core.Blocklist
+import com.bloodkite.browser.core.Engine
+import com.bloodkite.browser.core.Settings
 import java.io.ByteArrayInputStream
 
 /** Things only the activity can do for a full page. */

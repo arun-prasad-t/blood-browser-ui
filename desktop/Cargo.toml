@@ -11,13 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 blood-engine = { path = "../crates/blood-engine" }
-browser-core = { path = "../crates/core" }
 base64.workspace = true
+bloodkite-core = { path = "../crates/core" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "x11"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 extensions = { path = "../crates/extensions" }
 serde_json.workspace = true
-sha2 = "0.10"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 sys-locale = "0.3"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "platform-verifier"] }

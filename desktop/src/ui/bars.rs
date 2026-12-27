@@ -6,7 +6,7 @@ use crate::{
     shortcuts::Action,
     theme::{self, bold, icon},
 };
-use browser_core::{display_host, resolve, EngineKind};
+use bloodkite_core::{display_host, resolve, EngineKind};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, FontId, Key, Layout, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, Role,
 };

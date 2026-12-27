@@ -1,4 +1,4 @@
-package com.bloodui.browser
+package com.bloodkite.browser
 
 import android.content.Context
 import android.content.Intent
@@ -16,9 +16,9 @@ import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
-import com.bloodui.browser.core.Blocklist
-import com.bloodui.browser.core.Engine
-import com.bloodui.browser.page.FastView
+import com.bloodkite.browser.core.Blocklist
+import com.bloodkite.browser.core.Engine
+import com.bloodkite.browser.page.FastView
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -235,7 +235,7 @@ class BrowserTest {
     }
 
     @Test fun f_privateTabsKeepNothing() {
-        assumeTrue("This WebView is too old for private tabs", com.bloodui.browser.page.FullPage.privateTabsSupported())
+        assumeTrue("This WebView is too old for private tabs", com.bloodkite.browser.page.FullPage.privateTabsSupported())
         open("/cookie")
         page("Cookie none")
         menu("Reload")

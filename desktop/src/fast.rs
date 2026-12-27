@@ -2,7 +2,7 @@
 
 use crate::memory::Meter;
 use blood_engine::{Engine, Event, Modifiers, MouseButton, Options, PageId};
-use browser_core::Blocklist;
+use bloodkite_core::Blocklist;
 use eframe::egui::{self, CursorIcon, Key};
 use std::{
     path::{Path, PathBuf},

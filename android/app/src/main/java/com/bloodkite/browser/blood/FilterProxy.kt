@@ -1,4 +1,4 @@
-package com.bloodui.browser.blood
+package com.bloodkite.browser.blood
 
 import java.io.Closeable
 import java.io.InputStream

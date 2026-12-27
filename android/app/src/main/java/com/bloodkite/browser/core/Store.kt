@@ -1,4 +1,4 @@
-package com.bloodui.browser.core
+package com.bloodkite.browser.core
 
 import org.json.JSONArray
 import org.json.JSONObject

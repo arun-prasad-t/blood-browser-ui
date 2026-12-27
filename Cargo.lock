@@ -566,7 +566,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "browser-core"
+name = "bloodkite-core"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -993,7 +993,7 @@ dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
  "blood-engine",
- "browser-core",
+ "bloodkite-core",
  "eframe",
  "egui_extras",
  "extensions",

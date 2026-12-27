@@ -1,4 +1,4 @@
-package com.bloodui.browser.ui
+package com.bloodkite.browser.ui
 
 import android.app.AlertDialog
 import android.app.DownloadManager
@@ -18,16 +18,16 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
-import com.bloodui.browser.MainActivity
-import com.bloodui.browser.R
-import com.bloodui.browser.Tab
-import com.bloodui.browser.core.Address
-import com.bloodui.browser.core.Engine
-import com.bloodui.browser.core.SearchEngine
-import com.bloodui.browser.core.Settings
-import com.bloodui.browser.core.Suggestion
-import com.bloodui.browser.core.Theme
-import com.bloodui.browser.page.Failure
+import com.bloodkite.browser.MainActivity
+import com.bloodkite.browser.R
+import com.bloodkite.browser.Tab
+import com.bloodkite.browser.core.Address
+import com.bloodkite.browser.core.Engine
+import com.bloodkite.browser.core.SearchEngine
+import com.bloodkite.browser.core.Settings
+import com.bloodkite.browser.core.Suggestion
+import com.bloodkite.browser.core.Theme
+import com.bloodkite.browser.page.Failure
 
 /** Builds every screen that isn't a web page. Each is made when it opens and thrown away when it closes. */
 class Screens(private val on: MainActivity, private val kit: Kit) {

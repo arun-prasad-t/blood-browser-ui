@@ -317,7 +317,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("browser-core-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodkite-core-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
