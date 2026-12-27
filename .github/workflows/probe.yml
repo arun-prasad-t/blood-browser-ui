@@ -8,36 +8,25 @@ permissions:
 env:
   RUN: 52103503485
 jobs:
-  translated:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v7
-        with: { name: test-apks, path: apks, run-id: "${{ env.RUN }}", github-token: "${{ github.token }}" }
-      - run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-      - uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 31
-          arch: x86_64
-          target: google_apis
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-          script: bash android/engine/probe.sh apks
   arm:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 12
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        android: ["12.0.0", "16.0.0"]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
         with: { name: test-apks, path: apks, run-id: "${{ env.RUN }}", github-token: "${{ github.token }}" }
       - run: |
-          uname -r
-          sudo apt-get update -q >/dev/null; sudo apt-get install -yq "linux-modules-extra-$(uname -r)" adb 2>&1 | tail -3
-          sudo modprobe binder_linux devices=binder,hwbinder,vndbinder && echo binder ok; ls /dev/*binder* || true
-          grep -i binder /proc/filesystems /boot/config-$(uname -r) || true
-          docker run -itd --privileged --name android -p 5555:5555 redroid/redroid:12.0.0-latest androidboot.redroid_gpu_mode=guest
-          for i in $(seq 40); do adb connect localhost:5555; [ "$(adb shell getprop sys.boot_completed 2>/dev/null)" = 1 ] && break; sleep 3; done
-          docker ps -a; docker logs android 2>&1 | tail; adb devices
-          bash android/engine/probe.sh apks
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq adb 2>&1 | tail -1
+          sudo modprobe binder_linux
+          docker run -itd --privileged --name android -p 5555:5555 redroid/redroid:${{ matrix.android }}-latest androidboot.redroid_gpu_mode=guest androidboot.redroid_width=1080 androidboot.redroid_height=2400 androidboot.redroid_dpi=420
+          for i in $(seq 40); do adb connect localhost:5555 >/dev/null; [ "$(adb shell getprop sys.boot_completed 2>/dev/null)" = 1 ] && break; sleep 3; done
+          docker ps -a; adb devices; uname -r
+          adb shell 'getprop ro.product.cpu.abilist; getenforce; pm list packages | grep -i webview; dumpsys webviewupdate | head -5'
+          bash android/emulator-test.sh apks shots
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: "emulator-${{ matrix.android }}", path: shots }
