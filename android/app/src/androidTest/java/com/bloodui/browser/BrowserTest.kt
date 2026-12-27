@@ -182,7 +182,8 @@ class BrowserTest {
         open("/one")
         find(By.text("First page"))
         menu("Find on this page")
-        find(By.text("Find on this page")).text = "needle"
+        // The menu, on its way out, has an entry with the same words.
+        find(By.clazz("android.widget.EditText").text("Find on this page")).text = "needle"
         find(By.text("1 of 2"))
         picture("find")
         find(By.desc("Next match")).click()
