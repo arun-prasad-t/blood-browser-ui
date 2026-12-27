@@ -213,6 +213,7 @@ class MainActivity : Activity(), FullPageActivity {
             addTextChangedListener(OnText { if (typing) suggest(it) })
         }
         bar = kit.row()
+        barShows = null
         fillBar()
 
         findCount = kit.text("", 14f, colors.quiet)
@@ -281,17 +282,25 @@ class MainActivity : Activity(), FullPageActivity {
 
     // The bar
 
+    /** What the bar was last filled for. */
+    private var barShows: List<Any>? = null
+
     private fun fillBar() {
         val tab = tabs.selected
         val colors = kit.colors
-        filling = true
-        bar.removeAllViews()
-        (address.parent as? ViewGroup)?.removeView(address)
+        val fast = !typing && !tab.isStart && engineOf(tab) == Engine.Fast
         val icon = when {
             typing || tab.isStart || !Address.isWeb(tab.url) || tab.failure != null -> R.drawable.ic_search
             tab.url.startsWith("https://") -> R.drawable.ic_lock
             else -> R.drawable.ic_triangle_alert
         }
+        // A page that loads reports often. New buttons each time would lose the touch of someone pressing one.
+        val shows = listOf(typing, fast, icon, tabs.shown.size)
+        if (shows == barShows) return
+        barShows = shows
+        filling = true
+        bar.removeAllViews()
+        (address.parent as? ViewGroup)?.removeView(address)
         val lead = kit.icon(icon, 16).apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = kit.dp(10)
             contentDescription = when (icon) {
@@ -300,7 +309,6 @@ class MainActivity : Activity(), FullPageActivity {
                 else -> null
             }
         }
-        val fast = !typing && !tab.isStart && engineOf(tab) == Engine.Fast
         val field = kit.row(lead, address.weight(1f, MATCH_PARENT),
             if (fast) kit.icon(R.drawable.ic_gauge, 16, colors.accent).apply { contentDescription = "Fast mode" } else null,
             if (typing) kit.iconButton(R.drawable.ic_x, "Clear", 18) { address.setText("") } else null).apply {

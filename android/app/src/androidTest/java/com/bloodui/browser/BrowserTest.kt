@@ -83,7 +83,7 @@ class BrowserTest {
 
     private fun find(what: BySelector, seconds: Long = 15): UiObject2 {
         val found = device.wait(Until.findObject(what), seconds * 1000)
-        if (found == null) picture("missing-${++missing}")
+        if (found == null) explain("missing-${++missing}", "$what")
         assertNotNull("Not on the screen: $what", found)
         return found
     }
@@ -95,8 +95,17 @@ class BrowserTest {
 
     private fun until(what: String, seconds: Int = 20, test: () -> Boolean) {
         repeat(seconds * 5) { if (test()) return else Thread.sleep(200) }
-        picture("timeout")
+        explain("timeout", what)
         assertTrue(what, false)
+    }
+
+    /** Shows in the log what was on the screen when something wasn't. */
+    private fun explain(name: String, wanted: String) {
+        picture(name)
+        val screen = java.io.ByteArrayOutputStream().also(device::dumpWindowHierarchy).toString()
+        val words = Regex("(?:text|content-desc|class)=\"([^\"]+)\"").findAll(screen).map { it.groupValues[1].removePrefix("android.") }
+        android.util.Log.e("Browser", "$wanted. Asked for: $asked")
+        words.joinToString(" | ").chunked(900).forEach { android.util.Log.e("Browser", it) }
     }
 
     private fun picture(name: String) {
