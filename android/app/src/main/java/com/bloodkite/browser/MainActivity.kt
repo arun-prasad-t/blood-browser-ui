@@ -13,6 +13,7 @@ import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.ConnectivityManager
@@ -33,6 +34,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -58,6 +60,7 @@ import com.bloodkite.browser.page.FastPage
 import com.bloodkite.browser.page.FullPage
 import com.bloodkite.browser.page.FullPageActivity
 import com.bloodkite.browser.page.Held
+import com.bloodkite.browser.page.Media
 import com.bloodkite.browser.page.Page
 import com.bloodkite.browser.page.PageHost
 import com.bloodkite.browser.page.SwitchReason
@@ -97,6 +100,13 @@ class MainActivity : Activity(), FullPageActivity {
     private lateinit var cover: FrameLayout
     private var fullScreen: View? = null
     private var hideFullScreen: () -> Unit = {}
+
+    /** Whether the video there is wide, as soon as the page says so. */
+    private var fullScreenWide: Boolean? = null
+    private var rebuildLater = false
+
+    /** The page that the media notification belongs to. */
+    private var player: FullPage? = null
 
     /** Screens open on top, oldest first. Kept as recipes, so going back shows them up to date. */
     private val overlays = ArrayList<() -> View>()
@@ -143,6 +153,11 @@ class MainActivity : Activity(), FullPageActivity {
     }
 
     private fun handle(intent: Intent) {
+        if (intent.action == SHOW_PLAYING) {
+            val tab = tabs.all.find { it.page != null && it.page === player } ?: return
+            if (tab !== tabs.selected) open(tab)
+            return
+        }
         val text = when (intent.action) {
             Intent.ACTION_VIEW -> intent.dataString?.takeIf(Address::isWeb)
             Intent.ACTION_WEB_SEARCH -> intent.getStringExtra("query")
@@ -267,6 +282,11 @@ class MainActivity : Activity(), FullPageActivity {
     }
 
     private fun rebuild() {
+        // New views would push a video off the whole screen, and turning the phone for one is when this is called.
+        if (fullScreen != null) {
+            rebuildLater = true
+            return
+        }
         typing = false
         (tabs.selected.page?.view?.parent as? ViewGroup)?.removeAllViews()
         cover.removeAllViews()
@@ -615,6 +635,7 @@ class MainActivity : Activity(), FullPageActivity {
     private fun select(tab: Tab) {
         val old = tabs.selected
         if (old !== tab) {
+            showFullScreen(null) {}
             old.page?.hidden()
             if (old.isStart && old in tabs.all && old.private == tab.private) tabs.all.remove(old)
         }
@@ -809,6 +830,7 @@ class MainActivity : Activity(), FullPageActivity {
     override fun onRendererGone() {
         // Called while a view is still on the stack, so the views are destroyed a moment later.
         main.post {
+            showFullScreen(null) {}
             tabs.all.filter { it.page?.engine == Engine.Full }.forEach(tabs::sleep)
             if (tabs.selected.asleep) wake(tabs.selected)
             show()
@@ -1182,18 +1204,77 @@ class MainActivity : Activity(), FullPageActivity {
     }
 
     override fun showFullScreen(view: View?, onHide: () -> Unit) {
-        fullScreen?.let {
-            root.removeView(it)
-            hideFullScreen()
-        }
+        val old = fullScreen
+        if (old == null && view == null) return
+        val hideOld = hideFullScreen
+        // Before the page hears of it, because it answers by asking for the same again.
         fullScreen = view
         hideFullScreen = onHide
-        if (view != null) root.addView(view.apply { setBackgroundColor(android.graphics.Color.BLACK) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        if (Build.VERSION.SDK_INT >= 30) window.insetsController?.apply {
-            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (view != null) hide(WindowInsets.Type.systemBars()) else show(WindowInsets.Type.systemBars())
+        if (old != null) {
+            root.removeView(old)
+            hideOld()
         }
+        if (view != null) {
+            // Typing and open menus would cover it.
+            if (typing) endTyping()
+            root.addView(view.apply { setBackgroundColor(android.graphics.Color.BLACK) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        } else fullScreenWide = null
+        turnForVideo()
+        hideBars(view != null)
         window.decorView.keepScreenOn = view != null
+        if (view == null && rebuildLater) {
+            rebuildLater = false
+            rebuild()
+        }
+    }
+
+    override fun onFullScreenShape(wide: Boolean) {
+        fullScreenWide = wide
+        turnForVideo()
+    }
+
+    /** A wide video turns the screen on its side, even when the phone is set to stay upright. */
+    private fun turnForVideo() {
+        requestedOrientation = if (fullScreen != null && fullScreenWide == true) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    private var barsBefore = 0
+
+    @Suppress("DEPRECATION")
+    private fun hideBars(hidden: Boolean) {
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = if (hidden) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.apply {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (hidden) hide(WindowInsets.Type.systemBars()) else show(WindowInsets.Type.systemBars())
+            }
+            return
+        }
+        // Remembered the first time, because the theme decides whether the bars have dark icons.
+        if (hidden && window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY == 0) barsBefore = window.decorView.systemUiVisibility
+        window.decorView.systemUiVisibility = if (hidden) View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION else barsBefore
+    }
+
+    override fun onMedia(page: FullPage, media: Media?) {
+        if (media == null) {
+            if (page === player) {
+                player = null
+                MediaService.end()
+            }
+            return
+        }
+        // A tab that pauses says nothing about the one that plays.
+        if (page !== player && !media.playing) return
+        player = page
+        val tab = tabs.all.find { it.page === page }
+        val shown = when {
+            // The lock screen shows this to anyone.
+            tab?.private == true -> media.copy(title = "Private tab", artist = "", art = "")
+            else -> media.copy(title = media.title.ifBlank { tab?.title.orEmpty() }.ifBlank { "Playing" }, artist = media.artist.ifBlank { Address.display(tab?.url.orEmpty()) })
+        }
+        MediaService.show(this, shown, page::control)
     }
 
     // Coming and going
@@ -1264,9 +1345,11 @@ class MainActivity : Activity(), FullPageActivity {
         }
     }
 
-    private companion object {
-        const val FILES = 1
-        const val ROLE = 2
-        val SUGGEST = Any()
+    companion object {
+        /** Shows the tab that plays. The media notification sends this. */
+        const val SHOW_PLAYING = "com.bloodkite.browser.SHOW_PLAYING"
+        private const val FILES = 1
+        private const val ROLE = 2
+        private val SUGGEST = Any()
     }
 }

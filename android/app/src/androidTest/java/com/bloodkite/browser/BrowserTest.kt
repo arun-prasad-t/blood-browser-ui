@@ -1,9 +1,13 @@
 package com.bloodkite.browser
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -18,6 +22,7 @@ import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
+import androidx.webkit.WebViewFeature
 import com.bloodkite.browser.core.Blocklist
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.page.FastView
@@ -112,6 +117,8 @@ class BrowserTest {
         }
         device.wakeUp()
         device.executeShellCommand("wm dismiss-keyguard")
+        // Android explains the whole screen once, on top of it.
+        device.executeShellCommand("settings put secure immersive_mode_confirmations confirmed")
     }
 
     @After fun stop() {
@@ -400,6 +407,8 @@ class BrowserTest {
             device.click(device.displayWidth / 2, device.displayHeight / 2)
             filmGoesOn("Started", true)
             picture("film-full")
+            // A wide film turns the screen by itself. Then the phone is turned the other way.
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) until("The screen turned") { device.displayWidth > device.displayHeight }
             device.setOrientationLeft()
             Thread.sleep(2000)
             picture("film-turned")
@@ -414,5 +423,61 @@ class BrowserTest {
             device.setOrientationNatural()
             device.unfreezeRotation()
         }
+    }
+
+    private val notices get() = context.getSystemService(NotificationManager::class.java)
+
+    /** The media notification, or null. */
+    private fun notice() = notices.activeNotifications.firstOrNull { it.notification.channelId == MediaService.CHANNEL }?.notification
+
+    private fun press(button: String) {
+        until("The notification has a $button button") { notice()?.actions?.any { it.title == button } == true }
+        notice()!!.actions.first { it.title == button }.actionIntent.send()
+    }
+
+    @Test fun o_mediaNotificationControlsThePage() {
+        assumeTrue("This WebView is too old to tell what it plays", WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+        open("/film")
+        page("Film page")
+        Thread.sleep(1000)
+        device.click(device.displayWidth / 2, device.displayHeight / 2)
+        filmGoesOn("Started", true)
+        device.pressBack()
+        filmGoesOn("Left the whole screen", false)
+        assertEquals("Film page", notice()?.extras?.getString(Notification.EXTRA_TITLE))
+        press("Pause")
+        until("It paused") { film().first == "paused" }
+        press("Play")
+        filmGoesOn("Pressed play", false)
+
+        device.pressHome()
+        Thread.sleep(3000)
+        filmGoesOn("Out of sight", false)
+        device.openNotification()
+        Thread.sleep(2000)
+        picture("media-notification")
+        find(By.text("Film page"))
+        device.pressBack()
+
+        // The way Android's own controls and headphones do it.
+        @Suppress("DEPRECATION")
+        val session = notice()!!.extras.getParcelable<MediaSession.Token>(Notification.EXTRA_MEDIA_SESSION)!!
+        val controls = MediaController(context, session).transportControls
+        controls.pause()
+        until("It paused out of sight") { film().first == "paused" }
+        controls.play()
+        filmGoesOn("Played again out of sight", false)
+
+        open("/two")
+        page("Page two")
+        filmGoesOn("Behind another tab", false)
+        notice()!!.contentIntent.send()
+        page("Film page")
+        open("/one")
+        page("Page one")
+        press("Pause")
+        until("It paused behind another tab") { film().first == "paused" }
+        notice()!!.deleteIntent.send()
+        until("The notification is gone") { notice() == null }
     }
 }
