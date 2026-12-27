@@ -47,7 +47,7 @@ On Android:
 
 - Scripts in full mode need a version of Android System WebView from 2026 or later. With an older one only blocking rules work, and the app says so.
 - Extensions may be stopped while the app is out of sight.
-- A pop-up opens at the bottom of the screen, as wide as its page asks for but never wider than the phone.
+- A pop-up opens at the bottom of the screen. It is as wide as its page asks for, up to the width of the phone.
 - `tabs.setZoom` does nothing yet, and icons made as SVG aren't shown in the app's own lists.
 
 ## What works

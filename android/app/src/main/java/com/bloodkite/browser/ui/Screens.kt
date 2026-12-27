@@ -446,7 +446,8 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
     /** The pop-up of an extension, under its name. */
     fun popup(name: String, page: View): View {
         val size = page.layoutParams ?: ViewGroup.LayoutParams(kit.dp(320), kit.dp(200))
-        page.layoutParams = LinearLayout.LayoutParams(size.width, size.height).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        // Most pages have a padding of 16, which puts their text under the name.
+        page.layoutParams = LinearLayout.LayoutParams(size.width, size.height).apply { marginStart = kit.dp(4) }
         return kit.column(kit.row(kit.heading(name).weight(1f), kit.iconButton(R.drawable.ic_x, "Close", 20) { on.closeOverlay() })
             .apply { setPadding(kit.dp(20), 0, kit.dp(8), kit.dp(8)) }.fill(), page)
     }
