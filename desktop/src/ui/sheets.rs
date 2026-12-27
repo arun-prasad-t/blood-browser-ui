@@ -378,7 +378,7 @@ impl App {
         }
 
         heading(ui, "About");
-        ui.label(format!("Light Browser {}, a prototype. Fast mode is Blood Browser by Context.dev.", env!("CARGO_PKG_VERSION")));
+        ui.label(format!("Flitwing {}, a prototype. Fast mode is Blood Browser by Context.dev.", env!("CARGO_PKG_VERSION")));
         ui.add_space(24.0);
 
         if ask[0] {

@@ -1,4 +1,4 @@
-Blood UI for Android contains the work of others, under these licences.
+Flitwing for Android contains the work of others, under these licences.
 
 
 ======== Blood Browser: LICENSE ========

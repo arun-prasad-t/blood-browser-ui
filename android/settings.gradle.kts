@@ -5,5 +5,5 @@ dependencyResolutionManagement {
     repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS
     repositories { google(); mavenCentral() }
 }
-rootProject.name = "blood-ui-android"
+rootProject.name = "flitwing-android"
 include(":app")

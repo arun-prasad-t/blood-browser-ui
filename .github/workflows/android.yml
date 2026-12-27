@@ -75,7 +75,7 @@ jobs:
       - run: ls -l android/app/build/outputs/apk/*/*.apk
       - uses: actions/upload-artifact@v6
         with:
-          name: blood-ui-android
+          name: flitwing-android
           path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v6

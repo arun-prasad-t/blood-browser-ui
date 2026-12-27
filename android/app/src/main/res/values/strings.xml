@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Working name. "Blood Browser" belongs to Context.dev's project. -->
-    <string name="app_name">Blood UI</string>
+    <string name="app_name">Flitwing</string>
 </resources>
