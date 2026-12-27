@@ -2,7 +2,6 @@
 
 use crate::{
     addons::{self, Addons},
-    bridge::Blocker,
     fast::{self, Fast},
     full::{self, Events, FullEvent, TabId},
     memory::{Meter, Sample},
@@ -48,12 +47,9 @@ pub enum Do {
     UndoMode,
     Retry,
     StopLoading,
-    RestartFast,
     ClearHistory,
     ClearSiteData,
     SaveSettings,
-    /// Turns blocking on or off in full mode too.
-    ChangeBlocking,
     PressAddon(String),
     PressAddonMenu(String, serde_json::Value),
     AnswerAddon(bool),
@@ -101,8 +97,9 @@ pub struct App {
     pub addons: Addons,
     /// The list of add-ons next to the page.
     pub addon_menu: bool,
+    /// Typed into the field for adding one.
+    pub addon_path: String,
     pub popup_area: Option<Rect>,
-    blocker: Blocker,
     events: Events,
     inbox: mpsc::Receiver<FullEvent>,
     unknown_sites: (mpsc::Sender<(TabId, String)>, mpsc::Receiver<(TabId, String)>),
@@ -153,13 +150,10 @@ impl App {
             next_id: 0,
             closed: Vec::new(),
             context: WebContext::new(Some(store.dir().join("full"))),
-            addons: Addons::new(ctx, &store.dir().join("addons"))?,
+            addons: Addons::new(ctx, &store.dir().join("addons"), store.settings.block_ads)?,
             addon_menu: false,
+            addon_path: String::new(),
             popup_area: None,
-            blocker: {
-                let list = bloodkite_core::Blocklist::default();
-                Blocker::new(&list.webkit_rules(), list.url_patterns(), &store.dir().join("rules"))
-            },
             events: Events { sender, ctx: ctx.clone() },
             inbox,
             unknown_sites: mpsc::channel(),
@@ -386,7 +380,8 @@ impl App {
         tab.blocked = 0;
         tab.loading = true;
         let id = tab.id;
-        match &tab.view {
+        self.follow_rules(index);
+        match &self.tabs[index].view {
             View::Full { view, .. } => {
                 let _ = view.load_url(url);
             }
@@ -408,8 +403,28 @@ impl App {
     fn view_fits(&self, index: usize, url: &str) -> bool {
         match &self.tabs[index].view {
             View::Full { own, scripts_age, .. } => *scripts_age == self.addons.scripts_age && *own == self.addons.owner(url),
-            _ => true,
+            View::Fast { scripts_age, .. } => *scripts_age == self.addons.scripts_age,
+            View::None => true,
         }
+    }
+
+    /// Gives a page the blocking rules for its site, if it has older ones or those of another site.
+    fn follow_rules(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
+        let site = site_of(&tab.url).unwrap_or_default();
+        if !tab.is_awake() || tab.rules.as_ref().is_some_and(|(age, s)| *age == self.addons.rules_age && *s == site) {
+            return;
+        }
+        match &tab.view {
+            View::Full { view, .. } => self.addons.block(view, tab.private, &tab.url),
+            View::Fast { page, .. } => {
+                if let Some(fast) = &self.fast {
+                    fast.engine.block(*page, &self.addons.blocked(tab.private, &addons::host_of(&tab.url)));
+                }
+            }
+            View::None => {}
+        }
+        tab.rules = Some((self.addons.rules_age, site));
     }
 
     /// System engines disagree on what to show for a site that doesn't exist, some show nothing,
@@ -452,8 +467,8 @@ impl App {
         }
     }
 
-    fn reload(&mut self) {
-        let tab = self.tab_mut();
+    fn reload(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
         if tab.url.is_empty() {
             return;
         }
@@ -461,13 +476,14 @@ impl App {
             let url = tab.url.clone();
             tab.trail.fresh_view();
             let engine = tab.engine;
-            return self.load(self.current, &url, engine);
+            return self.load(index, &url, engine);
         }
         let url = tab.url.clone();
-        if !self.view_fits(self.current, &url) {
-            return self.sleep(self.current);
+        if !self.view_fits(index, &url) {
+            return self.sleep(index);
         }
-        let tab = self.tab_mut();
+        self.follow_rules(index);
+        let tab = &mut self.tabs[index];
         tab.typed = false;
         match &tab.view {
             View::Full { view, .. } => {
@@ -758,6 +774,11 @@ impl App {
                         tab.scroll = y;
                     }
                 }
+                Event::Said { page, binding, context, text } => {
+                    if let (Some(id), Some(fast)) = (self.by_page(page).map(|t| t.id), &self.fast) {
+                        self.addons.hear_fast(id, fast.engine.remote(), page, context, &binding, &text);
+                    }
+                }
                 Event::Blocked { page } => {
                     if let Some(tab) = self.by_page(page) {
                         tab.blocked += 1;
@@ -842,7 +863,7 @@ impl App {
                 self.sheet = None;
                 self.address.focus = true;
             }
-            Action::Reload => self.reload(),
+            Action::Reload => self.reload(self.current),
             Action::Back => self.step(-1),
             Action::Forward => self.step(1),
             Action::Find => {
@@ -990,7 +1011,7 @@ impl App {
                 self.tab_mut().only_here = Some((site, EngineKind::Fast));
                 self.use_mode(self.current, EngineKind::Fast, None);
             }
-            Do::Retry => self.reload(),
+            Do::Retry => self.reload(self.current),
             Do::StopLoading => {
                 let tab = self.tab_mut();
                 tab.loading = false;
@@ -1007,15 +1028,6 @@ impl App {
                     View::None => {}
                 }
             }
-            Do::RestartFast => {
-                for i in 0..self.tabs.len() {
-                    if self.tabs[i].page().is_some() {
-                        self.sleep(i);
-                    }
-                }
-                let kept = self.store.save_settings();
-                self.keep(kept);
-            }
             Do::ClearHistory => {
                 self.store.clear_history();
                 let kept = self.store.flush();
@@ -1030,10 +1042,6 @@ impl App {
                 }
                 self.clear_data = true;
                 self.say("Cookies and site data cleared");
-            }
-            Do::ChangeBlocking => {
-                self.addons.scripts_age += 1;
-                self.todo.push(Do::RestartFast);
             }
             Do::PressAddon(uuid) => {
                 let open = self.addons.popup.as_ref().is_some_and(|p| p.addon == uuid);
@@ -1069,11 +1077,12 @@ impl App {
                 // Those out of sight can start anew without anyone noticing.
                 for i in 0..self.tabs.len() {
                     let t = &self.tabs[i];
-                    if i != self.current && t.full().is_some() && !t.private && !t.typed && !t.playing {
+                    if i != self.current && t.is_awake() && !t.private && !t.typed && !t.playing {
                         self.sleep(i);
                     }
                 }
             }
+            Act::RulesChanged => self.addons.take_rules(),
             Act::OpenPopup { addon, url } => {
                 self.sheet = None;
                 self.menu = false;
@@ -1112,8 +1121,8 @@ impl App {
             Act::CloseTab { tab } => self.todo.push(Do::Close(tab)),
             Act::SleepTab { tab } => self.todo.push(Do::Sleep(tab)),
             Act::ReloadTab { tab } => {
-                if let Some(View::Full { view, .. }) = self.index(tab).map(|i| &self.tabs[i].view) {
-                    let _ = view.reload();
+                if let Some(i) = self.index(tab) {
+                    self.reload(i);
                 }
             }
             Act::StepTab { tab, by } => {
@@ -1130,8 +1139,10 @@ impl App {
                 }
             }
             Act::Run { tab, world, script, .. } => {
-                if let Some(view) = self.index(tab).and_then(|i| self.tabs[i].full()) {
-                    crate::bridge::run(view, world.as_deref(), &script);
+                match (self.index(tab).map(|i| &self.tabs[i].view), &self.fast) {
+                    (Some(View::Full { view, .. }), _) => crate::bridge::run(view, world.as_deref(), &script),
+                    (Some(View::Fast { page, .. }), Some(fast)) => fast.engine.run(*page, world.as_deref(), &script),
+                    _ => {}
                 }
             }
             Act::Fetch { reply, addon, url, method, headers, body } => {
@@ -1206,7 +1217,6 @@ impl App {
         self.take_fast_events(ctx);
         let tabs = self.addon_tabs();
         self.addons.with(|h| h.set_tabs(tabs));
-        self.addons.update();
         self.sample = self.meter.get();
         self.match_processes();
         self.sleep_idle(ctx);
@@ -1347,6 +1357,7 @@ impl App {
             if front && !self.tabs[i].is_awake() && !self.tabs[i].url.is_empty() {
                 self.wake(i, scale, ctx, frame);
             }
+            self.follow_rules(i);
             let area = self.area;
             let tab = &mut self.tabs[i];
             match &mut tab.view {
@@ -1366,7 +1377,7 @@ impl App {
                         }
                     }
                 }
-                View::Fast { page, visible, size } => {
+                View::Fast { page, visible, size, .. } => {
                     let Some(fast) = &self.fast else { continue };
                     let wanted = fast_size(area, scale, tab.zoom);
                     if front && *size != wanted {
@@ -1403,8 +1414,9 @@ impl App {
         if tab.engine == EngineKind::Fast {
             let fast = self.fast.as_ref().expect("started");
             let size = fast_size(self.area, scale, tab.zoom);
-            let page = fast.engine.open(&tab.url, tab.private, size.0, size.1, size.2);
-            tab.view = View::Fast { page, visible: true, size };
+            let page = fast.engine.open(self.addons.setup(&tab.url, tab.private, size));
+            tab.view = View::Fast { page, visible: true, size, scripts_age: self.addons.scripts_age };
+            tab.rules = Some((self.addons.rules_age, site_of(&tab.url).unwrap_or_default()));
             return;
         }
         let bounds = full::rect(self.area, scale);
@@ -1418,7 +1430,6 @@ impl App {
             downloads: &self.downloads,
             addons: &self.addons,
             own: own.clone(),
-            blocker: self.store.settings.block_ads.then_some(&self.blocker),
         };
         match full::open(frame, &mut self.context, &self.events, setup) {
             Ok(view) => {
@@ -1427,6 +1438,7 @@ impl App {
                 }
                 let _ = view.focus();
                 tab.view = View::Full { view, shown: true, bounds, own, scripts_age: self.addons.scripts_age };
+                tab.rules = Some((self.addons.rules_age, site_of(&tab.url).unwrap_or_default()));
             }
             Err(e) => {
                 tab.loading = false;
@@ -1440,8 +1452,7 @@ impl App {
             return true;
         }
         let Some(program) = &self.program else { return false };
-        let block = self.store.settings.block_ads;
-        match Fast::start(program, self.fast_profile(), self.downloads.clone(), block, &self.meter, ctx) {
+        match Fast::start(program, self.fast_profile(), self.downloads.clone(), &self.meter, ctx) {
             Ok(fast) => self.fast = Some(fast),
             Err(e) => {
                 self.program = None;
@@ -1457,7 +1468,7 @@ impl App {
             return;
         }
         let bounds = full::rect(Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0)), 1.0);
-        let setup = full::Setup { tab: 0, url: "about:blank", private: false, bounds, scroll: 0.0, downloads: &self.downloads, addons: &self.addons, own: None, blocker: None };
+        let setup = full::Setup { tab: 0, url: "about:blank", private: false, bounds, scroll: 0.0, downloads: &self.downloads, addons: &self.addons, own: None };
         if let Ok(view) = full::open(frame, &mut self.context, &self.events, setup) {
             let _ = view.set_visible(false);
             let _ = view.clear_all_browsing_data();

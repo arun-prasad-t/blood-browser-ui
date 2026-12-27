@@ -1,12 +1,16 @@
 (async () => {
   if (window.top !== window) {
-    browser.runtime.sendMessage({ frame: true });
-    // Tells the page that scripts reach frames, in the only way both can see.
-    top.postMessage('frame', '*');
+    // The background page passes it on to the top frame.
+    browser.runtime.sendMessage({ ask: 'frame' });
     return;
   }
-  const frame = new Promise((done) => addEventListener('message', (e) => e.data === 'frame' && done('frame')));
-  browser.runtime.onMessage.addListener((message, _, respond) => { setTimeout(respond, 10, message + '!'); return true; });
+  let heard;
+  const frame = new Promise((done) => { heard = done; });
+  browser.runtime.onMessage.addListener((message, _, respond) => {
+    if (message === 'frame') return heard(message);
+    setTimeout(respond, 10, message + '!');
+    return true;
+  });
   if (document.readyState === 'loading') await new Promise((done) => addEventListener('load', done));
   const port = browser.runtime.connect({ name: 'count' });
   const count = new Promise((done) => port.onMessage.addListener(done));

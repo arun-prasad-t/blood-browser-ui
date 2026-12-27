@@ -18,6 +18,19 @@ const PAGE: &str = "<!doctype html><title>Loading</title><style>body{font:18px s
     <script>document.title='Smoke test';window.fromPage=1;document.body.dataset.sees=typeof browser;
     if(top===window&&location.pathname==='/addon'){const f=document.createElement('iframe');f.src='/addon-frame';document.body.append(f)}document.getElementById('a').textContent=navigator.userAgent</script>";
 
+/// A page with something for each of our own extensions to do. It then writes down what happened.
+const OURS: &str = r#"<!doctype html><title>Loading</title><style>body{background:#fff;color:#000}</style>
+    <script>window.loaded=[]</script><script src="/banner_ads/x.js"></script><script src="/plain.js"></script>
+    <p class="ad-banner">Buy</p><p id="shown">Text</p><a href="/next?a=1&fbclid=2">Next</a>
+    <div id="cookie-box"><button onclick="window.said='no'">Reject all</button><button onclick="window.said='yes'">Accept all</button></div>
+    <script>setTimeout(() => {
+      const link = document.querySelector('a'), css = (e) => getComputedStyle(e);
+      link.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, composed: true }));
+      document.title = ['Ours', loaded.join(), css(document.querySelector('.ad-banner')).display, css(document.querySelector('#shown')).display, window.said,
+        link.search, location.search, css(document.documentElement).filter.slice(0, 6)].join(' ');
+    }, 1500)</script>"#;
+const OURS_WORK: &str = "Ours plain none block no ?a=1 ?keep=1 invert";
+
 /// What the test add-on puts in the page's title when all of it works.
 const EXPECTED: &str = "Add-on works Smoke add-on install 20 data echo! 2 frame rgb(1, 2, 3) undefined undefined";
 
@@ -32,7 +45,7 @@ pub struct Smoke {
     url: String,
     stage: Stage,
     since: Instant,
-    addon_done: bool,
+    addon_done: Vec<EngineKind>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,9 +54,11 @@ enum Stage {
     Load(EngineKind),
     Find(EngineKind),
     /// An add-on with a script in the page, a background page, and then its pop-up.
-    Adding,
-    Addon,
-    Popup,
+    Adding(EngineKind),
+    Addon(EngineKind),
+    Popup(EngineKind),
+    /// Our own extensions.
+    Ours(EngineKind),
     /// Time for a screenshot from outside.
     Hold(EngineKind),
 }
@@ -58,7 +73,13 @@ impl Smoke {
                 std::thread::spawn(move || {
                     let mut request = [0; 4096];
                     let _ = stream.read(&mut request);
-                    let body = if request.starts_with(b"GET /data") { "data" } else { PAGE };
+                    let body = match &request {
+                        r if r.starts_with(b"GET /data") => "data",
+                        r if r.starts_with(b"GET /ours") => OURS,
+                        r if r.starts_with(b"GET /banner_ads/") => "loaded.push('ad')",
+                        r if r.starts_with(b"GET /plain.js") => "loaded.push('plain')",
+                        _ => PAGE,
+                    };
                     let _ = write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -67,7 +88,7 @@ impl Smoke {
                 });
             }
         });
-        Ok(Self { url, stage: Stage::Start, since: Instant::now(), addon_done: false })
+        Ok(Self { url, stage: Stage::Start, since: Instant::now(), addon_done: Vec::new() })
     }
 
     pub fn step(&mut self, app: &mut App, ctx: &egui::Context) {
@@ -98,34 +119,52 @@ impl Smoke {
                     all.pages.values().sum::<u64>() / mb,
                     all.full / mb
                 );
-                if engine == EngineKind::Full && !self.addon_done {
+                if !self.addon_done.contains(&engine) {
                     app.close_find();
-                    app.addons.offer(&addon(), false, true);
-                    app.todo.push(Do::AnswerAddon(true));
-                    return Stage::Adding;
+                    if engine == EngineKind::Full {
+                        app.addons.offer(&addon());
+                        app.todo.push(Do::AnswerAddon(true));
+                    }
+                    return Stage::Adding(engine);
                 }
                 if engine == EngineKind::Full && app.fast_available() {
                     app.close_find();
+                    app.todo.push(Do::Go(self.url.clone()));
                     app.todo.push(Do::Mode { engine: EngineKind::Fast, remember: false, notice: Notice::Changed { remembered: false } });
                     return Stage::Load(EngineKind::Fast);
                 }
                 app.quit();
                 std::process::exit(0);
             }),
-            Stage::Adding => (app.addons.scripts_age > 0).then(|| {
+            Stage::Adding(engine) => (app.addons.scripts_age > 0).then(|| {
                 app.todo.push(Do::Go(format!("{}addon", self.url)));
-                Stage::Addon
+                Stage::Addon(engine)
             }),
-            Stage::Addon => (tab.title == EXPECTED).then(|| {
-                let addon = &app.addons.list[0];
+            // The first time, the add-on has just been installed.
+            Stage::Addon(engine) => (tab.engine == engine && tab.title == EXPECTED).then(|| {
+                let addon = app.addons.list.iter().find(|a| !a.ours).expect("added");
                 assert_eq!(addon.badge, "ok");
                 app.todo.push(Do::PressAddon(addon.uuid.clone()));
-                Stage::Popup
+                Stage::Popup(engine)
             }),
-            Stage::Popup => (tab.title == "Popup works 300px").then(|| {
-                println!("Add-ons work");
-                self.addon_done = true;
-                Stage::Hold(EngineKind::Full)
+            Stage::Popup(engine) => (tab.title == "Popup works 300px").then(|| {
+                println!("{engine:?} mode runs an add-on");
+                let ours: Vec<_> = app.addons.list.iter().filter(|a| a.ours).map(|a| a.uuid.clone()).collect();
+                app.addons.close_popup();
+                app.addons.with(|h| ours.iter().for_each(|a| h.enable(a, true)));
+                // Scripts of extensions turned on just now come with the next frame.
+                Stage::Ours(engine)
+            }),
+            Stage::Ours(_) if !tab.url.contains("/ours") && !tab.loading => {
+                if self.since.elapsed() > Duration::from_millis(500) {
+                    app.todo.push(Do::Go(format!("{}ours?keep=1&utm_source=smoke", self.url)));
+                }
+                None
+            }
+            Stage::Ours(engine) => (tab.title == OURS_WORK).then(|| {
+                println!("{engine:?} mode runs our own extensions");
+                self.addon_done.push(engine);
+                Stage::Hold(engine)
             }),
         };
         if let Some(next) = next {

@@ -339,9 +339,15 @@ impl App {
         setting(ui, &c, "Clear history", "Removes every page from history and suggestions.", |ui| ask[0] = button(ui, "Clear", false, &c).clicked());
         setting(ui, &c, "Clear cookies and site data", "Signs you out of sites, in both modes.", |ui| ask[1] = button(ui, "Clear cookies", false, &c).clicked());
 
-        setting(ui, &c, "Block ads and trackers", "In both modes. Open pages follow when they reload.", |ui| {
-            toggle(ui, &mut self.store.settings.block_ads, "Block ads and trackers", &c);
-        });
+        if let Some(blocker) = self.addons.list.iter().find(|a| a.id == crate::addons::AD_BLOCKER) {
+            let (uuid, mut on) = (blocker.uuid.clone(), blocker.enabled);
+            setting(ui, &c, "Block ads and trackers", "This is our Ad blocker extension. Its button turns it off for single sites.", |ui| {
+                toggle(ui, &mut on, "Block ads and trackers", &c);
+            });
+            if on != blocker.enabled {
+                self.addons.with(|h| h.enable(&uuid, on));
+            }
+        }
 
         heading(ui, "Fast and full mode");
         let available = self.program.is_some();
@@ -393,8 +399,7 @@ impl App {
             self.todo.push(Do::ClearSiteData);
         }
         if self.store.settings != before {
-            let restart = self.store.settings.block_ads != before.block_ads;
-            self.todo.push(if restart { Do::ChangeBlocking } else { Do::SaveSettings });
+            self.todo.push(Do::SaveSettings);
         }
     }
 }

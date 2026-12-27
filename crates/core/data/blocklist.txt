@@ -1,5 +1,5 @@
-# Ad and tracker hosts blocked in fast mode. One host per line; subdomains are blocked too.
-# Shared by the desktop and Android apps.
+# Ad and tracker hosts. One host per line; subdomains are blocked too. The Android app reads this
+# list, and extensions/ad-blocker/rules.json has the same hosts for the desktop app. A test compares them.
 2mdn.net
 33across.com
 3lift.com

@@ -17,6 +17,8 @@ use eframe::egui::{
 use extensions::Info;
 use std::path::Path;
 
+const GUIDE: &str = "https://github.com/arun-prasad-t/blood-browser-ui/blob/HEAD/docs/extensions.md";
+
 /// Buttons shown in the toolbar. The rest are behind the puzzle button.
 const SHOWN: usize = 3;
 
@@ -99,7 +101,7 @@ impl App {
         let list: Vec<Info> = self.addons.list.iter().filter(|a| a.enabled && (a.private || !private)).cloned().collect();
         egui::ScrollArea::vertical().max_height(ui.available_height() - 52.0).show(ui, |ui| {
             if list.is_empty() {
-                let text = if private { "No extension may run in private tabs." } else { "Add extensions made for Firefox to change how pages look and work." };
+                let text = if private { "No extension may run in private tabs." } else { "Extensions change how pages look and work. Turn on some of ours, or add others." };
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.add(egui::Label::new(RichText::new(text).size(15.0).color(c.quiet)).wrap());
@@ -128,7 +130,7 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            if button(ui, "Add or manage", list.is_empty(), &c).clicked() {
+            if button(ui, "All extensions", list.is_empty(), &c).clicked() {
                 self.addon_menu = false;
                 self.todo.push(Do::Show(Sheet::Addons));
             }
@@ -142,7 +144,7 @@ impl App {
             Question::Add(o) if o.updates => {
                 (format!("Update {} to {}?", o.name, o.release), o.can.clone(), o.missing.clone(), None, "Update", "Keep the old one")
             }
-            Question::Add(o) => (format!("Add {}?", o.name), o.can.clone(), o.missing.clone(), (!o.from_store).then_some(()), "Add", "Cancel"),
+            Question::Add(o) => (format!("Add {}?", o.name), o.can.clone(), o.missing.clone(), Some(()), "Add", "Cancel"),
             Question::Permission { name, lines, .. } => (format!("{name} asks for more"), lines.clone(), Vec::new(), None, "Allow", "Don't allow"),
         };
         let icon = match question {
@@ -173,7 +175,7 @@ impl App {
                 ui.label(RichText::new(text).font(bold(15.0)));
             }
             if note.take().is_some() {
-                ui.label(RichText::new("It comes from a file, not from Mozilla's catalogue. Only add it if you trust where you got it.").size(15.0));
+                ui.label(RichText::new("We didn't make it and haven't checked it. Only add it if you trust where you got it.").size(15.0));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -192,79 +194,83 @@ impl App {
 
     pub(super) fn draw_addons(&mut self, ui: &mut Ui) {
         let c = self.colors;
-        let list = self.addons.list.clone();
-        ui.label(RichText::new("Extensions made for Firefox work here in full mode. Some can only do part of what they do in Firefox.").size(16.0).color(c.quiet));
-        if !list.is_empty() {
-            heading(ui, "Yours");
-        }
-        for a in &list {
-            let more = if a.can.is_empty() { a.description.clone() } else { a.can.join(". ") };
-            let row = row(ui, &c, 76.0);
-            self.draw_addon_icon(ui, Rect::from_center_size(pos2(row.left() + 24.0, row.center().y), Vec2::splat(32.0)), a);
-            let (left, width) = (row.left() + 56.0, row.width() - 400.0);
-            let used = line(ui.painter(), pos2(left, row.top() + 26.0), width, &a.name, bold(16.0), if a.enabled { c.text } else { c.quiet });
-            line(ui.painter(), pos2(left + used + 8.0, row.top() + 26.0), width - used, &a.release, FontId::proportional(14.0), c.quiet);
-            line(ui.painter(), pos2(left, row.top() + 50.0), width, &more, FontId::proportional(14.0), c.quiet);
-            ui.scope_builder(egui::UiBuilder::new().id_salt(&a.uuid).max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
-                let mut on = a.enabled;
-                toggle(ui, &mut on, &format!("Use {}", a.name), &c);
-                if on != a.enabled {
-                    self.addons.with(|h| h.enable(&a.uuid, on));
-                }
-                if button(ui, "Remove", false, &c).clicked() {
-                    self.addons.with(|h| h.remove(&a.uuid));
-                }
-                if let Some(url) = a.options.clone().filter(|_| a.enabled) {
-                    if button(ui, "Options", false, &c).clicked() {
-                        self.todo.push(Do::Open { url, private: false, behind: false });
-                    }
-                }
-                let mut private = a.private;
-                if a.enabled && ui.checkbox(&mut private, "Private tabs").changed() {
-                    self.addons.with(|h| h.allow_private(&a.uuid, private));
-                }
-            });
+        let (ours, others): (Vec<Info>, Vec<Info>) = self.addons.list.iter().cloned().partition(|a| a.ours);
+        let modes = if self.fast_available() { " They work in fast mode and in full mode." } else { "" };
+        ui.label(RichText::new(format!("Extensions change how pages look and work.{modes} Open pages follow when they reload.")).size(16.0).color(c.quiet));
+        heading(ui, "Made by us");
+        for a in &ours {
+            self.draw_addon_row(ui, a);
         }
 
-        heading(ui, "Add from Mozilla's catalogue");
+        heading(ui, "Made by others");
+        for a in &others {
+            self.draw_addon_row(ui, a);
+        }
+        if others.is_empty() {
+            empty(ui, "None yet. Any developer can make one, in the same format as for Firefox and Chrome.", &c);
+        }
+        ui.add_space(12.0);
+        let mut add = None;
         ui.horizontal(|ui| {
-            let edit = egui::TextEdit::singleline(&mut self.addons.search.text).hint_text("Search addons.mozilla.org").desired_width(360.0).margin(Margin::symmetric(12, 10));
+            let edit = egui::TextEdit::singleline(&mut self.addon_path).hint_text("Path of an .xpi or .zip file, or of a folder").desired_width(400.0).margin(Margin::symmetric(12, 10));
             let response = Frame::new().stroke(egui::Stroke::new(1.0, c.quiet)).corner_radius(RADIUS).show(ui, |ui| ui.add(edit)).inner;
+            response.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Path of an extension"));
             let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if button(ui, "Search", true, &c).clicked() || enter {
-                self.addons.find();
+            if button(ui, "Add", true, &c).clicked() || enter {
+                // Copied paths often come with quotes around them.
+                add = Some(self.addon_path.trim().trim_matches(['"', '\'']).to_string()).filter(|p| !p.is_empty());
             }
-            if button(ui, "Open the site", false, &c).clicked() {
-                self.todo.push(Do::Open { url: "https://addons.mozilla.org/firefox/extensions/".into(), private: false, behind: false });
-            }
-            if self.addons.search.busy || self.addons.busy {
-                ui.spinner();
+            if button(ui, "How to make one", false, &c).clicked() {
+                self.todo.push(Do::Open { url: GUIDE.into(), private: false, behind: false });
             }
         });
-        match self.addons.search.found.clone() {
-            None if self.addons.search.busy => {}
-            None => empty(ui, "Leave the field empty to see what Mozilla recommends. You can also open an .xpi file with this browser.", &c),
-            Some(Err(e)) => empty(ui, &format!("The catalogue didn't answer: {e}"), &c),
-            Some(Ok(found)) if found.is_empty() => empty(ui, "Nothing found.", &c),
-            Some(Ok(found)) => {
-                for f in found {
-                    let row = row(ui, &c, 68.0);
-                    let width = row.width() - 140.0;
-                    let used = line(ui.painter(), pos2(row.left() + 8.0, row.top() + 22.0), width, &f.name, bold(16.0), c.text);
-                    let users = if f.users > 0 { format!("{} people use it", grouped(f.users)) } else { String::new() };
-                    line(ui.painter(), pos2(row.left() + 18.0 + used, row.top() + 22.0), width - used, &users, FontId::proportional(14.0), c.quiet);
-                    line(ui.painter(), pos2(row.left() + 8.0, row.top() + 46.0), width, &f.summary, FontId::proportional(14.0), c.quiet);
-                    ui.scope_builder(egui::UiBuilder::new().id_salt(&f.id).max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
-                        if list.iter().any(|a| a.id == f.id) {
-                            ui.label(RichText::new("Added").color(c.quiet));
-                        } else if ui.add_enabled_ui(!self.addons.busy, |ui| button(ui, "Add", false, &c).clicked()).inner {
-                            self.addons.get(&f);
-                        }
-                    });
-                }
-            }
+        ui.add_space(6.0);
+        ui.label(RichText::new("You can also drop the file or folder on this window.").size(14.0).color(c.quiet));
+        if let Some(path) = add {
+            self.addons.offer_file(Path::new(&path));
+            self.addon_path.clear();
+        }
+        for file in ui.input(|i| i.raw.dropped_files.clone()) {
+            self.addons.offer_file(file.path());
         }
         ui.add_space(24.0);
+    }
+
+    fn draw_addon_row(&mut self, ui: &mut Ui, a: &Info) {
+        let c = self.colors;
+        let more = if a.ours || a.can.is_empty() { a.description.clone() } else { a.can.join(". ") };
+        let row = row(ui, &c, 76.0);
+        self.draw_addon_icon(ui, Rect::from_center_size(pos2(row.left() + 24.0, row.center().y), Vec2::splat(32.0)), a);
+        let (left, width) = (row.left() + 56.0, row.width() - if a.ours { 260.0 } else { 420.0 });
+        let used = line(ui.painter(), pos2(left, row.top() + 26.0), width, &a.name, bold(16.0), if a.enabled { c.text } else { c.quiet });
+        if !a.ours {
+            line(ui.painter(), pos2(left + used + 8.0, row.top() + 26.0), width - used, &a.release, FontId::proportional(14.0), c.quiet);
+        }
+        line(ui.painter(), pos2(left, row.top() + 50.0), width, &more, FontId::proportional(14.0), c.quiet);
+        ui.scope_builder(egui::UiBuilder::new().id_salt(&a.uuid).max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
+            let mut on = a.enabled;
+            toggle(ui, &mut on, &format!("Use {}", a.name), &c);
+            if on != a.enabled {
+                self.addons.with(|h| h.enable(&a.uuid, on));
+            }
+            if !a.ours && button(ui, "Remove", false, &c).clicked() {
+                self.addons.with(|h| h.remove(&a.uuid));
+            }
+            if let Some(source) = &a.source {
+                if button(ui, "Load again", false, &c).on_hover_text(source.display().to_string()).clicked() {
+                    self.addons.offer_file(source);
+                }
+            }
+            if let Some(url) = a.options.clone().filter(|_| a.enabled) {
+                if button(ui, "Options", false, &c).clicked() {
+                    self.todo.push(Do::Open { url, private: false, behind: false });
+                }
+            }
+            let mut private = a.private;
+            if a.enabled && ui.checkbox(&mut private, "Private tabs").changed() {
+                self.addons.with(|h| h.allow_private(&a.uuid, private));
+            }
+        });
     }
 }
 
@@ -322,16 +328,4 @@ fn decode(root: &Path, icon: &str) -> Option<egui::ColorImage> {
     }
     let size = egui::SizeHint::Size { width: 64, height: 64, maintain_aspect_ratio: true };
     egui_extras::image::load_svg_bytes_with_size(&bytes, size, &Default::default()).ok()
-}
-
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(d);
-    }
-    out
 }

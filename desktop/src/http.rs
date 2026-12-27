@@ -1,4 +1,4 @@
-//! Requests that the app itself makes, for add-ons and for the add-on catalogue.
+//! Requests that the app itself makes, for extensions.
 
 use base64::prelude::*;
 use serde_json::{json, Value};
@@ -60,16 +60,4 @@ pub fn load(ask: Ask) -> Result<Answer, String> {
         headers: headers.map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect(),
         body: response.body_mut().with_config().limit(ask.limit).read_to_vec().map_err(|e| e.to_string())?,
     })
-}
-
-pub fn json(url: &str) -> Result<Value, String> {
-    let answer = load(Ask { url: url.into(), ..Default::default() })?;
-    if answer.status != 200 {
-        return Err(format!("The site answered with error {}", answer.status));
-    }
-    serde_json::from_slice(&answer.body).map_err(|e| e.to_string())
-}
-
-pub fn escape(text: &str) -> String {
-    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }

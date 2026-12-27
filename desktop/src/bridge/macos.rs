@@ -1,27 +1,18 @@
 use super::{Hear, Plan, Said};
 use block2::{DynBlock, RcBlock};
-use extensions::Kind;
+use extensions::{Kind, Rules};
 use objc2::{define_class, msg_send, rc::Retained, runtime::{AnyObject, ProtocolObject}, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_web_kit::{
     WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKScriptMessage, WKScriptMessageHandlerWithReply, WKUserContentController, WKUserScript,
     WKUserScriptInjectionTime,
 };
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::{cell::RefCell, path::{Path, PathBuf}, rc::Rc};
 use wry::{WebView, WebViewExtMacOS};
 
-pub const SEND: &str = "(text, addon) => webkit.messageHandlers['addon-' + addon].postMessage(text)";
+pub const SEND: Option<&str> = Some("(text, addon) => webkit.messageHandlers['addon-' + addon].postMessage(text)");
 
 type Answer = DynBlock<dyn Fn(*mut AnyObject, *mut NSString)>;
-
-pub struct Responder(RcBlock<dyn Fn(*mut AnyObject, *mut NSString)>);
-
-impl Responder {
-    pub fn respond(self, text: &str) {
-        let text = NSString::from_str(text);
-        self.0.call((Retained::as_ptr(&text) as *mut AnyObject, std::ptr::null_mut()));
-    }
-}
 
 struct Listener {
     addon: String,
@@ -46,7 +37,12 @@ define_class!(
             let body = unsafe { message.body() };
             let text = body.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_default();
             let Listener { addon, kind, tab, hear } = self.ivars();
-            hear(Said { addon: addon.clone(), kind: *kind, tab: *tab, text, respond: Responder(answer.copy()) });
+            let answer = answer.copy();
+            let respond = Box::new(move |text: &str| {
+                let text = NSString::from_str(text);
+                answer.call((Retained::as_ptr(&text) as *mut AnyObject, std::ptr::null_mut()));
+            });
+            hear(Said { addon: addon.clone(), kind: *kind, tab: *tab, text, respond });
         }
     }
 );
@@ -103,33 +99,64 @@ pub fn run(view: &WebView, world: Option<&str>, script: &str) {
 }
 
 /// Rules that keep pages from loading ads and trackers. Compiled once, then shared by all pages.
-#[derive(Clone, Default)]
-pub struct Blocker(Rc<RefCell<Rules>>);
+pub struct Blocker {
+    folder: PathBuf,
+    lists: Vec<List>,
+}
+
+struct List {
+    addon: String,
+    private: bool,
+    text: String,
+    state: Rc<RefCell<State>>,
+}
 
 #[derive(Default)]
-struct Rules {
+struct State {
     ready: Option<Retained<WKContentRuleList>>,
     /// Views that were opened while the rules were still being compiled.
     waiting: Vec<Retained<WKUserContentController>>,
 }
 
 impl Blocker {
-    pub fn new(rules: &str, _: Vec<String>, folder: &Path) -> Self {
-        let blocker = Self::default();
+    pub fn new(folder: &Path) -> Self {
         let _ = std::fs::create_dir_all(folder);
-        let Some(main) = MainThreadMarker::new() else { return blocker };
-        let place = NSURL::fileURLWithPath(&NSString::from_str(&folder.to_string_lossy()));
-        let slot = Rc::clone(&blocker.0);
+        Self { folder: folder.into(), lists: Vec::new() }
+    }
+
+    /// Takes new rules. Open views keep the old ones until [`Blocker::apply`].
+    pub fn set(&mut self, rules: &[Rules]) {
+        let mut old = std::mem::take(&mut self.lists);
+        for r in rules {
+            let text = extensions::webkit(&r.list);
+            if let Some(i) = old.iter().position(|l| l.addon == r.addon && l.text == text) {
+                self.lists.push(List { private: r.private, ..old.swap_remove(i) });
+                continue;
+            }
+            let state = Rc::default();
+            self.compile(&r.addon, &text, &state);
+            self.lists.push(List { addon: r.addon.clone(), private: r.private, text, state });
+        }
+        for l in old {
+            // Nobody wants these any more, not even when they are ready.
+            l.state.borrow_mut().waiting.clear();
+        }
+    }
+
+    fn compile(&self, name: &str, text: &str, state: &Rc<RefCell<State>>) {
+        let Some(main) = MainThreadMarker::new() else { return };
+        let place = NSURL::fileURLWithPath(&NSString::from_str(&self.folder.to_string_lossy()));
+        let slot = Rc::clone(state);
         let done = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
             // SAFETY: WebKit passes valid objects or null.
             unsafe {
                 if let Some(e) = error.as_ref() {
-                    eprintln!("The ad blocker's rules don't work: {e}");
+                    eprintln!("An extension's blocking rules don't work: {e}");
                 }
-                let mut rules = slot.borrow_mut();
-                rules.ready = Retained::retain(list);
-                let waiting = std::mem::take(&mut rules.waiting);
-                if let Some(list) = &rules.ready {
+                let mut state = slot.borrow_mut();
+                state.ready = Retained::retain(list);
+                let waiting = std::mem::take(&mut state.waiting);
+                if let Some(list) = &state.ready {
                     waiting.iter().for_each(|m| m.addContentRuleList(list));
                 }
             }
@@ -138,21 +165,27 @@ impl Blocker {
         unsafe {
             if let Some(store) = WKContentRuleListStore::storeWithURL(Some(&place), main) {
                 store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
-                    Some(&NSString::from_str("block")),
-                    Some(&NSString::from_str(rules)),
+                    Some(&NSString::from_str(name)),
+                    Some(&NSString::from_str(text)),
                     Some(&done),
                 );
             }
         }
-        blocker
     }
-}
 
-pub fn block(view: &WebView, blocker: &Blocker) {
-    let mut rules = blocker.0.borrow_mut();
-    match &rules.ready {
+    /// Makes a view follow the rules. The page's address makes no difference here.
+    pub fn apply(&self, view: &WebView, private: bool, _: &str) {
+        let manager = view.manager();
         // SAFETY: called on the main thread.
-        Some(list) => unsafe { view.manager().addContentRuleList(list) },
-        None => rules.waiting.push(view.manager()),
+        unsafe {
+            manager.removeAllContentRuleLists();
+            for l in self.lists.iter().filter(|l| l.private || !private) {
+                let mut state = l.state.borrow_mut();
+                match &state.ready {
+                    Some(list) => manager.addContentRuleList(list),
+                    None => state.waiting.push(manager.clone()),
+                }
+            }
+        }
     }
 }

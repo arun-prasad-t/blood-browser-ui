@@ -1,4 +1,5 @@
 use super::{Plan, Said};
+use extensions::Rules;
 use gtk::{
     gio,
     glib::{self, translate::{from_glib_none, IntoGlib, ToGlibPtr}},
@@ -12,15 +13,15 @@ use webkit2gtk::{
 };
 use wry::{WebView, WebViewExtUnix};
 
-pub const SEND: &str = "(text, addon) => webkit.messageHandlers['addon-' + addon].postMessage(text)";
+pub const SEND: Option<&str> = Some("(text, addon) => webkit.messageHandlers['addon-' + addon].postMessage(text)");
 
-pub struct Responder {
+struct Responder {
     reply: *mut ffi::WebKitScriptMessageReply,
     context: Context,
 }
 
 impl Responder {
-    pub fn respond(self, text: &str) {
+    fn respond(self, text: &str) {
         let value = Value::new_string(&self.context, Some(text));
         // SAFETY: we hold a reference to `reply` until we are dropped.
         unsafe { ffi::webkit_script_message_reply_return_value(self.reply, value.to_glib_none().0) };
@@ -76,7 +77,7 @@ pub fn start(plan: Plan, view: &WebView, url: &str) {
     if let Some(manager) = view.webview().user_content_manager() {
         let speak = |addon: &str, kind| -> Handler {
             let (addon, hear) = (addon.to_string(), Rc::clone(&hear));
-            Box::new(move |text, respond| hear(Said { addon: addon.clone(), kind, tab, text, respond }))
+            Box::new(move |text, respond| hear(Said { addon: addon.clone(), kind, tab, text, respond: Box::new(move |t| respond.respond(t)) }))
         };
         if let Some((addon, kind)) = &own {
             listen(&manager, addon, None, speak(addon, *kind));
@@ -109,62 +110,99 @@ pub fn run(view: &WebView, world: Option<&str>, script: &str) {
 }
 
 /// Rules that keep pages from loading ads and trackers. Compiled once, then shared by all pages.
-#[derive(Clone, Default)]
-pub struct Blocker(Rc<RefCell<Rules>>);
+pub struct Blocker {
+    store: Option<*mut ffi::WebKitUserContentFilterStore>,
+    lists: Vec<List>,
+}
 
-enum Rules {
+struct List {
+    addon: String,
+    private: bool,
+    text: String,
+    state: Rc<RefCell<State>>,
+}
+
+enum State {
     /// Still being compiled. Holds the views that wait for them.
     Waiting(Vec<UserContentManager>),
     Ready(*mut ffi::WebKitUserContentFilter),
 }
 
-impl Default for Rules {
-    fn default() -> Self {
-        Self::Waiting(Vec::new())
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Self::Ready(filter) = self {
+            // SAFETY: matches the reference from `saved`. Views hold their own.
+            unsafe { ffi::webkit_user_content_filter_unref(*filter) };
+        }
     }
 }
 
 fn add(manager: &UserContentManager, filter: *mut ffi::WebKitUserContentFilter) {
-    // SAFETY: the filter is never freed.
+    // SAFETY: the filter lives as long as its `State`.
     unsafe { ffi::webkit_user_content_manager_add_filter(manager.to_glib_none().0, filter) };
 }
 
 impl Blocker {
-    pub fn new(rules: &str, _: Vec<String>, folder: &Path) -> Self {
-        let blocker = Self::default();
-        let Ok(folder) = CString::new(folder.to_string_lossy().as_bytes()) else { return blocker };
-        let bytes = glib::Bytes::from(rules.as_bytes());
-        let done = Box::into_raw(Box::new(blocker.0.clone()));
-        // SAFETY: the store and the bytes outlive the call, and `saved` takes `done` back.
-        unsafe {
-            let store = ffi::webkit_user_content_filter_store_new(folder.as_ptr());
-            ffi::webkit_user_content_filter_store_save(store, c"block".as_ptr(), bytes.to_glib_none().0, ptr::null_mut(), Some(saved), done.cast());
-            glib::gobject_ffi::g_object_unref(store.cast());
+    pub fn new(folder: &Path) -> Self {
+        let folder = CString::new(folder.to_string_lossy().as_bytes()).ok();
+        // SAFETY: makes a new object, which lives as long as the app.
+        let store = folder.map(|f| unsafe { ffi::webkit_user_content_filter_store_new(f.as_ptr()) });
+        Self { store, lists: Vec::new() }
+    }
+
+    /// Takes new rules. Open views keep the old ones until [`Blocker::apply`].
+    pub fn set(&mut self, rules: &[Rules]) {
+        let Some(store) = self.store else { return };
+        let mut old = std::mem::take(&mut self.lists);
+        for r in rules {
+            let text = extensions::webkit(&r.list);
+            if let Some(i) = old.iter().position(|l| l.addon == r.addon && l.text == text) {
+                self.lists.push(List { private: r.private, ..old.swap_remove(i) });
+                continue;
+            }
+            let state = Rc::new(RefCell::new(State::Waiting(Vec::new())));
+            let done = Box::into_raw(Box::new(Rc::clone(&state)));
+            let bytes = glib::Bytes::from(text.as_bytes());
+            let Ok(name) = CString::new(r.addon.as_str()) else { continue };
+            // SAFETY: the store outlives the call, WebKit keeps what else it needs, and `saved` takes `done` back.
+            unsafe { ffi::webkit_user_content_filter_store_save(store, name.as_ptr(), bytes.to_glib_none().0, ptr::null_mut(), Some(saved), done.cast()) };
+            self.lists.push(List { addon: r.addon.clone(), private: r.private, text, state });
         }
-        blocker
+        for l in old {
+            // Nobody wants these any more, not even when they are ready.
+            if let State::Waiting(managers) = &mut *l.state.borrow_mut() {
+                managers.clear();
+            }
+        }
+    }
+
+    /// Makes a view follow the rules. The page's address makes no difference here.
+    pub fn apply(&self, view: &WebView, private: bool, _: &str) {
+        let Some(manager) = view.webview().user_content_manager() else { return };
+        // SAFETY: called with a live object.
+        unsafe { ffi::webkit_user_content_manager_remove_all_filters(manager.to_glib_none().0) };
+        for l in self.lists.iter().filter(|l| l.private || !private) {
+            match &mut *l.state.borrow_mut() {
+                State::Waiting(managers) => managers.push(manager.clone()),
+                State::Ready(filter) => add(&manager, *filter),
+            }
+        }
     }
 }
 
 unsafe extern "C" fn saved(store: *mut glib::gobject_ffi::GObject, result: *mut gio::ffi::GAsyncResult, done: glib::ffi::gpointer) {
-    // SAFETY: called once, with the pointer from `Blocker::new`.
+    // SAFETY: called once, with the pointer from `Blocker::set`.
     unsafe {
-        let done = Box::from_raw(done as *mut Rc<RefCell<Rules>>);
+        let done = Box::from_raw(done as *mut Rc<RefCell<State>>);
         let mut error = ptr::null_mut();
         let filter = ffi::webkit_user_content_filter_store_save_finish(store.cast(), result, &mut error);
         if error.is_null() {
-            if let Rules::Waiting(managers) = done.replace(Rules::Ready(filter)) {
+            let old = done.replace(State::Ready(filter));
+            if let State::Waiting(managers) = &old {
                 managers.iter().for_each(|m| add(m, filter));
             }
         } else {
-            eprintln!("The ad blocker's rules don't work: {}", glib::translate::from_glib_full::<_, glib::Error>(error));
+            eprintln!("An extension's blocking rules don't work: {}", glib::translate::from_glib_full::<_, glib::Error>(error));
         }
-    }
-}
-
-pub fn block(view: &WebView, blocker: &Blocker) {
-    let Some(manager) = view.webview().user_content_manager() else { return };
-    match &mut *blocker.0.borrow_mut() {
-        Rules::Waiting(managers) => managers.push(manager),
-        Rules::Ready(filter) => add(&manager, *filter),
     }
 }

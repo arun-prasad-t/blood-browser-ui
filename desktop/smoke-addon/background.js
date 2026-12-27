@@ -10,6 +10,7 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
     const back = await browser.tabs.sendMessage(sender.tab.id, 'echo', { frameId: 0 });
     return { reason, result, data, back, name: browser.i18n.getMessage('name') };
   }
+  if (message.ask === 'frame') browser.tabs.sendMessage(sender.tab.id, 'frame', { frameId: 0 });
   if (message.ask === 'popup') {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     await browser.scripting.executeScript({ target: { tabId: tab.id }, func: (title) => { document.title = title; }, args: ['Popup works ' + message.width] });

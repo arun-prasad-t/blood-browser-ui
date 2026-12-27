@@ -1,9 +1,9 @@
 //! WebView2 has no worlds in its own interface, but its DevTools protocol does.
 
-use super::{Hear, Plan, Said};
-use extensions::Kind;
+use super::{devtools::{self, BINDING}, Hear, Plan, Said};
+use extensions::{Kind, Rules};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path, rc::Rc};
+use std::{collections::HashMap, path::Path};
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
     Microsoft::Web::WebView2::Win32::ICoreWebView2,
@@ -11,25 +11,8 @@ use webview2_com::{
 use windows_core::{HSTRING, PWSTR};
 use wry::{WebView, WebViewExtWindows};
 
-pub const SEND: &str = "(text, addon) => new Promise((done) => {
-    const w = (globalThis.__addonWaits ??= { n: 0, all: new Map() });
-    w.all.set(++w.n, done);
-    globalThis['addonSend-' + addon](w.n + ':' + text);
-})";
-
-pub struct Responder {
-    view: ICoreWebView2,
-    context: Value,
-    number: String,
-}
-
-impl Responder {
-    pub fn respond(self, text: &str) {
-        let n = &self.number;
-        let expression = format!("{{ const w = globalThis.__addonWaits; const done = w?.all.get({n}); w?.all.delete({n}); done?.({}); }}", json!(text));
-        call(&self.view, "Runtime.evaluate", json!({ "expression": expression, "contextId": self.context }), None);
-    }
-}
+/// DevTools is the only way here.
+pub const SEND: Option<&str> = None;
 
 fn call(view: &ICoreWebView2, method: &str, params: Value, then: Option<Box<dyn FnOnce(&str)>>) {
     let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, answer| {
@@ -71,14 +54,12 @@ fn on(view: &ICoreWebView2, event: &str, run: impl Fn(Value) + 'static) {
 fn hear_from(view: &ICoreWebView2, kinds: HashMap<String, Kind>, tab: Option<u64>, hear: Hear) {
     let speaker = view.clone();
     on(view, "Runtime.bindingCalled", move |v| {
-        let Some(addon) = v["name"].as_str().and_then(|n| n.strip_prefix("addonSend-")) else { return };
-        let Some((number, text)) = v["payload"].as_str().and_then(|p| p.split_once(':')) else { return };
-        // It becomes part of a script, and a page could try to imitate us.
-        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-            return;
-        }
+        let Some((addon, number, text)) = devtools::read(v["name"].as_str().unwrap_or(""), v["payload"].as_str().unwrap_or("")) else { return };
         let Some(kind) = kinds.get(addon) else { return };
-        let respond = Responder { view: speaker.clone(), context: v["executionContextId"].clone(), number: number.into() };
+        let (view, context, number) = (speaker.clone(), v["executionContextId"].clone(), number.to_string());
+        let respond = Box::new(move |text: &str| {
+            call(&view, "Runtime.evaluate", json!({ "expression": devtools::answer(&number, text), "contextId": context }), None);
+        });
         hear(Said { addon: addon.into(), kind: *kind, tab, text: text.into(), respond });
     });
 }
@@ -98,10 +79,10 @@ pub fn start(plan: Plan, view: &WebView, url: &str) {
     call(&engine, "Runtime.enable", json!({}), None);
     call(&engine, "Page.enable", json!({}), None);
     if let Some((addon, _)) = &own {
-        call(&engine, "Runtime.addBinding", json!({ "name": format!("addonSend-{addon}") }), None);
+        call(&engine, "Runtime.addBinding", json!({ "name": format!("{BINDING}{addon}") }), None);
     }
     for (addon, world) in &worlds {
-        call(&engine, "Runtime.addBinding", json!({ "name": format!("addonSend-{addon}"), "executionContextName": world }), None);
+        call(&engine, "Runtime.addBinding", json!({ "name": format!("{BINDING}{addon}"), "executionContextName": world }), None);
     }
     for s in &scripts {
         let mut params = json!({ "source": s.source });
@@ -142,18 +123,24 @@ pub fn run(view: &WebView, world: Option<&str>, script: &str) {
     call(&engine, "Page.getFrameTree", json!({}), Some(Box::new(find)));
 }
 
-/// Addresses of ads and trackers that pages must not load.
-#[derive(Clone, Default)]
-pub struct Blocker(Rc<Vec<String>>);
+/// Rules for what pages must not load. This engine takes a list of addresses for each page.
+#[derive(Default)]
+pub struct Blocker(Vec<Rules>);
 
 impl Blocker {
-    pub fn new(_: &str, patterns: Vec<String>, _: &Path) -> Self {
-        Self(Rc::new(patterns))
+    pub fn new(_: &Path) -> Self {
+        Self::default()
     }
-}
 
-pub fn block(view: &WebView, blocker: &Blocker) {
-    let engine = view.webview();
-    call(&engine, "Network.enable", json!({}), None);
-    call(&engine, "Network.setBlockedURLs", json!({ "urls": *blocker.0 }), None);
+    /// Takes new rules. Open views keep the old ones until [`Blocker::apply`].
+    pub fn set(&mut self, rules: &[Rules]) {
+        self.0 = rules.to_vec();
+    }
+
+    /// Makes a view follow the rules for a page of `host`.
+    pub fn apply(&self, view: &WebView, private: bool, host: &str) {
+        let engine = view.webview();
+        call(&engine, "Network.enable", json!({}), None);
+        call(&engine, "Network.setBlockedURLs", json!({ "urls": devtools::blocked(&self.0, private, host) }), None);
+    }
 }

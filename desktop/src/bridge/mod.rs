@@ -1,8 +1,8 @@
-//! Puts add-on scripts into full-mode pages, in worlds of their own, and carries what they say.
-//! Every system engine has this, each in its own way.
+//! Puts extension scripts into pages, in worlds of their own, and carries what they say.
+//! Every system engine has this, each in its own way. Fast mode has it through [`devtools`].
 
 use extensions::{Kind, Script};
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 use wry::WebView;
 
 #[cfg(target_os = "linux")]
@@ -15,7 +15,26 @@ mod engine;
 #[path = "windows.rs"]
 mod engine;
 
-pub use engine::{block, run, Blocker, Responder, SEND};
+pub mod devtools;
+
+pub use engine::{run, Blocker};
+
+/// JavaScript for a function that hands text to the app. It works in every engine that this
+/// computer has: only those behind DevTools give a page the function that this looks for.
+pub fn send() -> Cow<'static, str> {
+    match engine::SEND {
+        None => devtools::SEND.into(),
+        Some(send) => format!(
+            "(text, addon) => (typeof globalThis['{}' + addon] === 'function' ? ({}) : ({send}))(text, addon)",
+            devtools::BINDING,
+            devtools::SEND
+        )
+        .into(),
+    }
+}
+
+/// Gives a script its answer.
+pub type Respond = Box<dyn FnOnce(&str)>;
 
 /// Something a script said. `respond` has to be called once, now or later.
 pub struct Said {
@@ -23,7 +42,7 @@ pub struct Said {
     pub kind: Kind,
     pub tab: Option<u64>,
     pub text: String,
-    pub respond: Responder,
+    pub respond: Respond,
 }
 
 pub type Hear = Rc<dyn Fn(Said)>;

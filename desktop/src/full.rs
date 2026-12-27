@@ -2,7 +2,6 @@
 
 use crate::{
     addons::{Addons, ORIGIN},
-    bridge::{self, Blocker},
     shortcuts,
     theme::Palette,
 };
@@ -81,7 +80,6 @@ pub struct Setup<'a> {
     pub addons: &'a Addons,
     /// The add-on whose own page this is.
     pub own: Option<String>,
-    pub blocker: Option<&'a Blocker>,
 }
 
 pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Events, setup: Setup) -> wry::Result<WebView> {
@@ -184,9 +182,7 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
         );
     }
     let view = builder.build_as_child(window)?;
-    if let Some(blocker) = setup.blocker {
-        bridge::block(&view, blocker);
-    }
+    setup.addons.block(&view, private, setup.url);
     setup.addons.plan(tab, setup.own, private).start(&view, setup.url);
     Ok(view)
 }

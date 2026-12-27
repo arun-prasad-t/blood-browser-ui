@@ -27,7 +27,7 @@
   function addStyle(text) {
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(text);
-    const add = () => { document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]; };
-    add();
+    // The list may come from another world, where Blood gives it no iterator.
+    document.adoptedStyleSheets.push(sheet);
   }
 })();

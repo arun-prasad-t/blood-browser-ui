@@ -6,13 +6,16 @@
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(`
     html { filter: ${turn} !important; background-color: #fff !important; }
+    /* Not every engine turns the background of the whole page around. */
+    html::before { content: ""; position: fixed; inset: 0; z-index: -2147483648; background: #fff; }
     :is(${media}) { filter: ${turn} !important; }
     picture img, [style*="background-image"] :is(${media}) { filter: none !important; }
   `);
-  const has = () => document.adoptedStyleSheets.includes(sheet);
+  const has = () => document.adoptedStyleSheets.indexOf(sheet) >= 0;
   const set = (on) => {
     if (on === has()) return;
-    document.adoptedStyleSheets = on ? [...document.adoptedStyleSheets, sheet] : document.adoptedStyleSheets.filter((s) => s !== sheet);
+    if (on) document.adoptedStyleSheets.push(sheet);
+    else document.adoptedStyleSheets.splice(document.adoptedStyleSheets.indexOf(sheet), 1);
   };
 
   // A page that has chosen no colour is white.

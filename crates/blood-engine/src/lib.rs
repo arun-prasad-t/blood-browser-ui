@@ -7,7 +7,7 @@
 mod process;
 mod protocol;
 
-pub use protocol::{free_path, safe_name, Engine, Options};
+pub use protocol::{free_path, safe_name, Engine, Options, Remote, Setup};
 
 pub type PageId = u64;
 
@@ -32,6 +32,8 @@ pub enum Event {
     Copied { text: String },
     Scrolled { page: PageId, y: f64 },
     Blocked { page: PageId },
+    /// A script called one of the functions in [`Setup::bindings`].
+    Said { page: PageId, binding: String, context: i64, text: String },
     Download(Download),
     /// This page's process died.
     Crashed { page: PageId },

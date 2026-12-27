@@ -1,14 +1,14 @@
-//! Firefox add-ons in the desktop app: their background pages, pop-ups and messages, and the
-//! catalogue at addons.mozilla.org.
+//! Extensions in the desktop app: their background pages, pop-ups, messages and blocking rules.
 
 use crate::{
-    bridge::{self, Hear, Plan, Responder, Said},
+    bridge::{self, devtools, Blocker, Hear, Plan, Respond, Said},
     full::TabId,
     http,
 };
+use blood_engine::{PageId, Remote, Setup};
 use bloodkite_core::Store;
 use eframe::egui;
-use extensions::{Action, Host, Info, Kind, Offer, Platform, SCHEME};
+use extensions::{Action, Host, Info, Kind, Offer, Platform, Rules, OURS, SCHEME};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -17,7 +17,6 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{mpsc, Arc, Mutex},
-    time::{Duration, Instant},
 };
 use wry::{
     http::{Request, Response},
@@ -28,27 +27,14 @@ use wry::{
 /// What add-on pages get as their address: engines on Windows only know `https`.
 pub const ORIGIN: &str = if cfg!(windows) { "https://moz-extension." } else { "moz-extension://" };
 
-const CATALOGUE: &str = "https://addons.mozilla.org/api/v5/addons";
-const BIGGEST: u64 = 100_000_000;
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Our own ad blocker, which the settings know too.
+pub const AD_BLOCKER: &str = "ad-blocker@bloodkite";
 
-/// An entry of the catalogue.
-#[derive(Clone, Debug)]
-pub struct Found {
-    pub id: String,
-    pub name: String,
-    pub summary: String,
-    pub users: u64,
-    pub release: String,
-    file: String,
-    hash: String,
-}
-
-/// Answers from other threads.
-enum News {
-    Fetched { addon: String, reply: u64, result: Result<Value, String> },
-    Found(Result<Vec<Found>, String>),
-    Package { result: Result<Vec<u8>, String>, from_store: bool, ask: bool },
+/// The answer to a request that ran on another thread.
+struct Fetched {
+    addon: String,
+    reply: u64,
+    result: Result<Value, String>,
 }
 
 /// A question about an add-on that waits for the person.
@@ -66,16 +52,9 @@ pub struct Popup {
     pub size: egui::Vec2,
 }
 
-#[derive(Default)]
-pub struct Search {
-    pub text: String,
-    pub busy: bool,
-    pub found: Option<Result<Vec<Found>, String>>,
-}
-
 /// Reachable from the engines' callbacks, which all run on the main thread.
 struct Shared {
-    replies: RefCell<(u64, HashMap<u64, Responder>)>,
+    replies: RefCell<(u64, HashMap<u64, Respond>)>,
     /// Actions for the app, which it takes in its next frame.
     rest: RefCell<Vec<Action>>,
     ctx: egui::Context,
@@ -84,20 +63,22 @@ struct Shared {
 pub struct Addons {
     host: Arc<Mutex<Host>>,
     shared: Rc<Shared>,
-    news: (mpsc::Sender<News>, mpsc::Receiver<News>),
+    fetched: (mpsc::Sender<Fetched>, mpsc::Receiver<Fetched>),
     backgrounds: HashMap<String, WebView>,
     pub popup: Option<Popup>,
     pub questions: Vec<Question>,
-    pub search: Search,
-    pub busy: bool,
     pub list: Vec<Info>,
     /// Grows whenever pages that are open now have old scripts.
     pub scripts_age: u64,
-    checked: Option<Instant>,
+    blocker: Blocker,
+    /// The same for the rules on what pages load.
+    pub rules_age: u64,
+    rules: Vec<Rules>,
 }
 
 impl Addons {
-    pub fn new(ctx: &egui::Context, folder: &Path) -> std::io::Result<Self> {
+    /// `block_ads` is what the person chose before the ad blocker was an extension.
+    pub fn new(ctx: &egui::Context, folder: &Path, block_ads: bool) -> std::io::Result<Self> {
         let os = if cfg!(windows) { "win" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
         let platform = Platform {
             os: os.into(),
@@ -105,25 +86,27 @@ impl Addons {
             name: crate::NAME.into(),
             version: env!("CARGO_PKG_VERSION").into(),
             language: sys_locale::get_locale().filter(|l| l.len() >= 2 && l != "C").map_or("en-US".into(), |l| l.split('.').next().unwrap_or("en-US").replace('_', "-")),
-            send: bridge::SEND.into(),
+            send: bridge::send().into(),
             origin: ORIGIN.into(),
         };
-        let host = Host::open(folder, platform)?;
+        let mut host = Host::open(folder, platform)?;
+        host.provide(OURS, |o| o.on && (o.id() != AD_BLOCKER || block_ads))?;
         let shared = Shared { replies: RefCell::default(), rest: RefCell::default(), ctx: ctx.clone() };
         let mut addons = Self {
             list: host.list(),
             host: Arc::new(Mutex::new(host)),
             shared: Rc::new(shared),
-            news: mpsc::channel(),
+            fetched: mpsc::channel(),
             backgrounds: HashMap::new(),
             popup: None,
             questions: Vec::new(),
-            search: Search::default(),
-            busy: false,
             scripts_age: 0,
-            checked: None,
+            blocker: Blocker::new(&folder.join("rules")),
+            rules_age: 0,
+            rules: Vec::new(),
         };
         addons.after();
+        addons.take_rules();
         Ok(addons)
     }
 
@@ -162,6 +145,44 @@ impl Addons {
             host.message(&said.addon, said.kind, said.tab, &said.text, reply);
             pass_on(&mut host, &shared);
         })
+    }
+
+    /// A script on a page in fast mode called us.
+    pub fn hear_fast(&self, tab: TabId, engine: Remote, page: PageId, context: i64, binding: &str, payload: &str) {
+        let Some((addon, number, text)) = devtools::read(binding, payload) else { return };
+        let number = number.to_string();
+        let respond = Box::new(move |text: &str| engine.run_in(page, context, &devtools::answer(&number, text)));
+        self.hear()(Said { addon: addon.into(), kind: Kind::Content, tab: Some(tab), text: text.into(), respond });
+    }
+
+    /// What a page in fast mode needs so that add-ons work in it.
+    pub fn setup(&self, url: &str, private: bool, size: (u32, u32, f64)) -> Setup {
+        let host = self.host.lock().unwrap();
+        Setup {
+            url: url.into(),
+            private,
+            size,
+            blocked: self.blocked(private, &host_of(url)),
+            bindings: host.worlds(private).into_iter().map(|(addon, world)| (format!("{}{addon}", devtools::BINDING), world)).collect(),
+            scripts: host.scripts(private).into_iter().map(|s| (s.world, s.source)).collect(),
+        }
+    }
+
+    /// Reads the add-ons' rules anew. Open pages follow with [`Addons::block`].
+    pub fn take_rules(&mut self) {
+        self.rules = self.host.lock().unwrap().rules();
+        self.blocker.set(&self.rules);
+        self.rules_age += 1;
+    }
+
+    /// Makes a page in full mode follow the rules.
+    pub fn block(&self, view: &WebView, private: bool, url: &str) {
+        self.blocker.apply(view, private, &host_of(url));
+    }
+
+    /// Addresses that a page of `host` in fast mode must not load.
+    pub fn blocked(&self, private: bool, host: &str) -> Vec<String> {
+        devtools::blocked(&self.rules, private, host)
     }
 
     /// What a tab's view needs so that add-ons work in it.
@@ -283,7 +304,9 @@ impl Addons {
 
     /// The actions that are left for the app.
     pub fn take_actions(&mut self) -> Vec<Action> {
-        self.take_news();
+        while let Ok(Fetched { addon, reply, result }) = self.fetched.1.try_recv() {
+            self.with(|h| h.fetched(&addon, reply, result));
+        }
         if let Some(wait) = self.with(Host::tick) {
             self.shared.ctx.request_repaint_after(wait);
         }
@@ -291,57 +314,47 @@ impl Addons {
     }
 
     pub fn fetch(&self, addon: String, reply: u64, request: http::Ask) {
-        let (sender, ctx) = (self.news.0.clone(), self.shared.ctx.clone());
+        let (sender, ctx) = (self.fetched.0.clone(), self.shared.ctx.clone());
         std::thread::spawn(move || {
             let result = http::load(request).map(http::Answer::to_json);
-            let _ = sender.send(News::Fetched { addon, reply, result });
+            let _ = sender.send(Fetched { addon, reply, result });
             ctx.request_repaint();
         });
     }
 
     // Adding
 
-    fn take_news(&mut self) {
-        while let Ok(news) = self.news.1.try_recv() {
-            match news {
-                News::Fetched { addon, reply, result } => self.with(|h| h.fetched(&addon, reply, result)),
-                News::Found(found) => {
-                    self.search.busy = false;
-                    self.search.found = Some(found);
-                }
-                News::Package { result, from_store, ask } => {
-                    self.busy = false;
-                    match result {
-                        Ok(bytes) => self.offer(&bytes, from_store, ask),
-                        Err(e) => self.notify("The add-on didn't download", &e),
-                    }
-                }
-            }
-        }
-    }
-
     fn notify(&self, title: &str, message: &str) {
         self.shared.rest.borrow_mut().push(Action::Notify { title: title.into(), message: message.into() });
         self.shared.ctx.request_repaint();
     }
 
-    /// Reads an add-on and asks the person about it. An update that wants nothing new goes in unasked.
-    pub fn offer(&mut self, bytes: &[u8], from_store: bool, ask: bool) {
-        match self.with(|h| h.offer(bytes, from_store)) {
-            Ok(offer) if offer.updates && !offer.wants_more && !ask => {
-                if let Err(e) = self.with(|h| h.accept(offer)) {
-                    self.notify("An add-on didn't update", &e);
-                }
-            }
-            Ok(offer) => self.questions.push(Question::Add(offer)),
-            Err(e) => self.notify("This add-on can't be added", &e),
+    /// Reads an add-on and asks the person about it. `path` is a packed one or a developer's folder.
+    pub fn offer_file(&mut self, path: &Path) {
+        if path.is_dir() {
+            let offer = self.with(|h| h.offer_folder(path));
+            return self.ask(offer);
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => self.offer(&bytes),
+            Err(e) => self.notify("This file can't be read", &e.to_string()),
         }
     }
 
-    pub fn offer_file(&mut self, path: &Path) {
-        match std::fs::read(path) {
-            Ok(bytes) => self.offer(&bytes, false, true),
-            Err(e) => self.notify("The add-on's file can't be read", &e.to_string()),
+    pub fn offer(&mut self, bytes: &[u8]) {
+        let offer = self.with(|h| h.offer(bytes));
+        self.ask(offer);
+    }
+
+    fn ask(&mut self, offer: Result<Offer, String>) {
+        match offer {
+            // A developer who tries a change needs no question, unless it wants more than before.
+            Ok(offer) if offer.updates && !offer.wants_more && offer.source.is_some() => {
+                self.questions.insert(0, Question::Add(offer));
+                self.answer(true);
+            }
+            Ok(offer) => self.questions.push(Question::Add(offer)),
+            Err(e) => self.notify("This extension can't be added", &e),
         }
     }
 
@@ -362,51 +375,6 @@ impl Addons {
         }
     }
 
-    pub fn find(&mut self) {
-        let text = self.search.text.trim().to_string();
-        self.search.busy = true;
-        let sort = if text.is_empty() { "&promoted=recommended&sort=users".to_string() } else { format!("&q={}", http::escape(&text)) };
-        let url = format!("{CATALOGUE}/search/?app=firefox&type=extension&page_size=20{sort}");
-        let (sender, ctx) = (self.news.0.clone(), self.shared.ctx.clone());
-        std::thread::spawn(move || {
-            let found = http::json(&url).map(|v| v["results"].as_array().into_iter().flatten().filter_map(Found::read).collect());
-            let _ = sender.send(News::Found(found));
-            ctx.request_repaint();
-        });
-    }
-
-    pub fn get(&mut self, found: &Found) {
-        self.busy = true;
-        self.download(found.clone(), true);
-    }
-
-    fn download(&self, found: Found, ask: bool) {
-        let (sender, ctx) = (self.news.0.clone(), self.shared.ctx.clone());
-        std::thread::spawn(move || {
-            let result = found.load();
-            let _ = sender.send(News::Package { result, from_store: true, ask });
-            ctx.request_repaint();
-        });
-    }
-
-    /// Looks for newer releases of add-ons from the catalogue, once a day.
-    pub fn update(&mut self) {
-        if self.checked.is_some_and(|t| t.elapsed() < DAY) {
-            return;
-        }
-        self.checked = Some(Instant::now());
-        for info in self.list.iter().filter(|i| i.from_store && i.enabled) {
-            let (id, release) = (info.id.clone(), info.release.clone());
-            let (sender, ctx) = (self.news.0.clone(), self.shared.ctx.clone());
-            std::thread::spawn(move || {
-                let Ok(v) = http::json(&format!("{CATALOGUE}/addon/{}/", http::escape(&id))) else { return };
-                let Some(found) = Found::read(&v).filter(|f| f.id == id && f.release != release) else { return };
-                let _ = sender.send(News::Package { result: found.load(), from_store: true, ask: false });
-                ctx.request_repaint();
-            });
-        }
-    }
-
     pub fn quit(&mut self) {
         self.popup = None;
         self.backgrounds.clear();
@@ -422,7 +390,7 @@ fn pass_on(host: &mut Host, shared: &Shared) {
                 if std::env::var_os("ADDON_LOG").is_some() {
                     eprintln!("answer {reply}: {}", text.chars().take(300).collect::<String>());
                 }
-                r.respond(&text);
+                r(&text);
             }
         } else {
             if std::env::var_os("ADDON_LOG").is_some() {
@@ -434,37 +402,11 @@ fn pass_on(host: &mut Host, shared: &Shared) {
     }
 }
 
-impl Found {
-    fn read(v: &Value) -> Option<Self> {
-        // Texts come in several languages, by code.
-        let text = |v: &Value| match v {
-            Value::Object(all) => all.get("en-US").or(all.values().find(|v| v.is_string())).and_then(Value::as_str).unwrap_or("").to_string(),
-            v => v.as_str().unwrap_or("").to_string(),
-        };
-        let file = &v["current_version"]["file"];
-        Some(Self {
-            id: v["guid"].as_str()?.into(),
-            name: text(&v["name"]),
-            summary: text(&v["summary"]).replace(['\n', '\r'], " "),
-            users: v["average_daily_users"].as_u64().unwrap_or(0),
-            release: v["current_version"]["version"].as_str().unwrap_or("").into(),
-            file: file["url"].as_str().filter(|u| u.starts_with("https://addons.mozilla.org/"))?.into(),
-            hash: file["hash"].as_str()?.strip_prefix("sha256:")?.to_lowercase(),
-        })
-    }
-
-    fn load(&self) -> Result<Vec<u8>, String> {
-        use sha2::{Digest, Sha256};
-        let answer = http::load(http::Ask { url: self.file.clone(), limit: BIGGEST, ..Default::default() })?;
-        if answer.status != 200 {
-            return Err(format!("addons.mozilla.org answered with error {}", answer.status));
-        }
-        let hash: String = Sha256::digest(&answer.body).iter().map(|b| format!("{b:02x}")).collect();
-        if hash != self.hash {
-            return Err("The file isn't the one that addons.mozilla.org promised.".into());
-        }
-        Ok(answer.body)
-    }
+pub fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or("", |(_, r)| r);
+    let place = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = place.rsplit('@').next().unwrap_or("");
+    host.split(':').next().unwrap_or("").to_lowercase()
 }
 
 /// Bookmarks, history and downloads for add-ons with a permission for them.

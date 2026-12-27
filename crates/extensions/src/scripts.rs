@@ -134,15 +134,15 @@ pub fn add_style(css: &str) -> String {
     let css = json!(css);
     format!(
         "(() => {{ const {{ sheets }} = globalThis.{HELPERS}; if (sheets.has({css})) return; const s = new CSSStyleSheet(); s.replaceSync({css}); \
-         sheets.set({css}, s); document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; }})()"
+         sheets.set({css}, s); document.adoptedStyleSheets.push(s); }})()"
     )
 }
 
 pub fn remove_style(css: &str) -> String {
     let css = json!(css);
     format!(
-        "(() => {{ const {{ sheets }} = globalThis.{HELPERS}; const s = sheets.get({css}); sheets.delete({css}); \
-         document.adoptedStyleSheets = document.adoptedStyleSheets.filter((x) => x !== s); }})()"
+        "(() => {{ const {{ sheets }} = globalThis.{HELPERS}; const at = document.adoptedStyleSheets.indexOf(sheets.get({css})); sheets.delete({css}); \
+         if (at >= 0) document.adoptedStyleSheets.splice(at, 1); }})()"
     )
 }
 
