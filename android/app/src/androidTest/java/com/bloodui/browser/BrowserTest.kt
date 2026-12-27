@@ -4,8 +4,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
@@ -13,6 +18,7 @@ import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
 import com.bloodui.browser.core.Blocklist
 import com.bloodui.browser.core.Engine
+import com.bloodui.browser.page.FastView
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -27,6 +33,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
 /** Uses the app the way a person does, on pages this test serves itself. */
@@ -39,6 +46,9 @@ class BrowserTest {
 
     /** Query strings of the pages asked for, by path. Pages report what happened to them this way. */
     private val asked = ConcurrentHashMap<String, String>()
+
+    /** Everything asked for, as it came. Requests sent right after each other can arrive in another order. */
+    private val requests = CopyOnWriteArrayList<String>()
 
     private val pages = mapOf(
         "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
@@ -56,8 +66,13 @@ class BrowserTest {
 
     private val server = ServerSocket(0)
     /** This phone by another address than [base]'s, one that the engines don't treat as local. */
-    private val otherAddress: String = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
-        .first { it is Inet4Address && !it.isLoopbackAddress }.hostAddress!!
+    private val otherAddress: String by lazy {
+        fun address() = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }?.hostAddress
+        // An emulator that has just started isn't on its network yet.
+        until("The phone is on a network", 60) { address() != null }
+        address()!!
+    }
     private val base get() = "http://127.0.0.1:${server.localPort}"
 
     @Before fun start() {
@@ -72,7 +87,8 @@ class BrowserTest {
                             while (reader.readLine().isNotEmpty()) Unit
                             val path = target.substringBefore('?')
                             asked[path] = Uri.decode(target.substringAfter('?', ""))
-                            val body = pages[path]?.replace("ADS", "$otherAddress:${server.localPort}")?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
+                            requests += Uri.decode(target)
+                            val body = pages[path]?.let { if ("ADS" in it) it.replace("ADS", "$otherAddress:${server.localPort}") else it }?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
                             if (path == "/notes.bin") {
                                 s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=notes.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".toByteArray())
                                 return@use
@@ -122,7 +138,7 @@ class BrowserTest {
         picture(name)
         val screen = java.io.ByteArrayOutputStream().also(device::dumpWindowHierarchy).toString()
         val words = Regex("(?:text|content-desc|class)=\"([^\"]+)\"").findAll(screen).map { it.groupValues[1].removePrefix("android.") }
-        android.util.Log.e("Browser", "$wanted. Asked for: $asked")
+        android.util.Log.e("Browser", "$wanted. Asked for: $requests")
         words.joinToString(" | ").chunked(900).forEach { android.util.Log.e("Browser", it) }
     }
 
@@ -136,7 +152,16 @@ class BrowserTest {
         var missing = 0
     }
 
-    private fun title() = app.store.history().firstOrNull()?.title
+    /** Asks the fast page on the screen, on the app's own thread. */
+    private fun fast(ask: (FastView) -> Boolean): Boolean {
+        var answer = false
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            fun look(view: View): FastView? = view as? FastView ?: (view as? ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { look(g.getChildAt(it)) } }
+            answer = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                .firstNotNullOfOrNull { look(it.window.decorView) }?.let(ask) ?: false
+        }
+        return answer
+    }
 
     @Test fun a_fullModeOpensPagesAndGoesBack() {
         open("/one")
@@ -249,11 +274,14 @@ class BrowserTest {
         open("/form")
         page("Form page")
         asked.clear()
+        val started = SystemClock.elapsedRealtime()
+        fun note(what: String) = android.util.Log.i("Browser", "$what after ${SystemClock.elapsedRealtime() - started} ms")
         menu("Switch to fast mode")
         val page = find(By.desc("Page in fast mode"))
         until("The engine loaded the page") { asked.containsKey("/form") }
-        until("It was drawn") { find(By.desc("Page in fast mode")).visibleBounds.height() > 0 && title() == "Form page" }
-        Thread.sleep(3000)
+        note("Loaded")
+        until("It was drawn", 60) { fast { it.pictureBytes > 0 } }
+        note("Drawn")
         picture("fast-page")
         val box = page.visibleBounds
         val dp = context.resources.displayMetrics.density
@@ -261,9 +289,11 @@ class BrowserTest {
         device.click(box.left + (100 * dp).toInt(), box.top + (164 * dp).toInt())
         until("The button was pressed") { asked["/pressed"] == "yes" }
         device.click(box.left + (100 * dp).toInt(), box.top + (108 * dp).toInt())
-        Thread.sleep(1500)
+        until("The text box was chosen") { fast { it.editing } }
+        note("Chosen")
         device.executeShellCommand("input text hello")
-        until("The text arrived, got ${asked["/typed"]}") { asked["/typed"] == "hello" }
+        until("The text arrived") { "/typed?hello" in requests }
+        note("Typed, $requests,")
         Thread.sleep(1000)
         picture("fast-typed")
         device.pressBack()
