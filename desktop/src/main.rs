@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// GTK, which WebKitGTK needs, and our window each have an event loop, so they take turns.
 #[cfg(target_os = "linux")]
 fn run(options: eframe::NativeOptions, create: eframe::AppCreator) -> Result<(), Box<dyn std::error::Error>> {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use winit::platform::x11::{register_xlib_error_hook, EventLoopBuilderExtX11};
     // Pages can only be placed inside our window under X11, which every Wayland desktop also offers.
     std::env::set_var("GDK_BACKEND", "x11");
@@ -134,11 +134,19 @@ fn run(options: eframe::NativeOptions, create: eframe::AppCreator) -> Result<(),
     // WebKit causes harmless ones, for example while a page's window goes away.
     register_xlib_error_hook(Box::new(|_, _| true));
     let mut app = eframe::create_native(NAME, options, create, &events);
+    let mut busy = Instant::now();
     loop {
         while gtk::events_pending() {
             gtk::main_iteration_do(false);
+            busy = Instant::now();
         }
-        if let eframe::EframePumpStatus::Exit(code) = app.pump_eframe_app(&mut events, Some(Duration::from_millis(8))) {
+        // Our own window's events end the wait early, but those of a page in full mode don't.
+        let wait = match full::OPEN_VIEWS.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => 200,
+            _ if busy.elapsed() < Duration::from_secs(1) => 6,
+            _ => 24,
+        };
+        if let eframe::EframePumpStatus::Exit(code) = app.pump_eframe_app(&mut events, Some(Duration::from_millis(wait))) {
             // Let WebKit write its cookies before the process ends.
             while gtk::events_pending() {
                 gtk::main_iteration_do(false);

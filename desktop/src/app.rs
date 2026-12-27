@@ -1172,6 +1172,8 @@ impl App {
                 View::None => {}
             }
         }
+        let count = self.tabs.iter().filter(|t| t.full().is_some()).count();
+        full::OPEN_VIEWS.store(count, Ordering::Relaxed);
     }
 
     fn wake(&mut self, index: usize, scale: f32, ctx: &egui::Context, frame: &eframe::Frame) {

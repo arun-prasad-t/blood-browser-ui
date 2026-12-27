@@ -6,7 +6,7 @@ use eframe::egui;
 use std::{
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
-    sync::mpsc::Sender,
+    sync::{atomic::AtomicUsize, mpsc::Sender},
 };
 use wry::{
     dpi::{PhysicalPosition, PhysicalSize},
@@ -15,6 +15,9 @@ use wry::{
 };
 
 pub type TabId = u64;
+
+/// How many pages are awake in full mode.
+pub static OPEN_VIEWS: AtomicUsize = AtomicUsize::new(0);
 
 pub enum FullEvent {
     Loading { tab: TabId, on: bool },
