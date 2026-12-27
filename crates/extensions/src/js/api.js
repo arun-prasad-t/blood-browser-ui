@@ -19,7 +19,7 @@
   // Every function works with a promise, and with a callback as its last argument.
   let lastError = null;
   const both = (run) => (...args) => {
-    const done = typeof args.at(-1) === 'function' ? args.pop() : null;
+    const done = typeof args[args.length - 1] === 'function' ? args.pop() : null;
     const result = (async () => run(...args))();
     if (!done) return result;
     result.then(
