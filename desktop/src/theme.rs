@@ -79,7 +79,7 @@ impl Palette {
         v.window_shadow.color = Color32::from_black_alpha(40);
         for (w, fill) in [
             (&mut v.widgets.noninteractive, Color32::TRANSPARENT),
-            (&mut v.widgets.inactive, self.frame),
+            (&mut v.widgets.inactive, self.line.gamma_multiply(0.5)),
             (&mut v.widgets.hovered, self.line),
             (&mut v.widgets.active, self.line),
             (&mut v.widgets.open, self.line),

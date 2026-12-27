@@ -61,11 +61,14 @@ pub struct Tab {
     pub view: View,
     pub loading: bool,
     pub error: Option<String>,
+    /// The address a full-mode view still reports until the asked-for one arrives.
+    pub leaving: Option<String>,
     pub scroll: f64,
     pub zoom: f64,
     pub last_used: Instant,
     pub trail: Trail,
     pub notice: Option<Notice>,
+    pub noticed: Instant,
     pub find: Find,
     /// Text typed into the page since it loaded. Sleeping would lose it.
     pub typed: bool,
@@ -76,6 +79,8 @@ pub struct Tab {
     pub process: Option<u32>,
     pub cursor: CursorIcon,
     pub link: Option<String>,
+    /// Where a link was pressed that should open in a new tab, once the page says which it is.
+    pub open_behind: Option<(f64, f64)>,
     pub dialog: Option<Dialog>,
     pub drop_down: Option<DropDown>,
 }
@@ -92,11 +97,13 @@ impl Tab {
             view: View::None,
             loading: false,
             error: None,
+            leaving: None,
             scroll: 0.0,
             zoom: 1.0,
             last_used: Instant::now(),
             trail: Trail::default(),
             notice: None,
+            noticed: Instant::now(),
             find: Find::default(),
             typed: false,
             playing: false,
@@ -105,6 +112,7 @@ impl Tab {
             process: None,
             cursor: CursorIcon::Default,
             link: None,
+            open_behind: None,
             dialog: None,
             drop_down: None,
         }

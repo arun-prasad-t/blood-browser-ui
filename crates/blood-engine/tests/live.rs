@@ -139,6 +139,7 @@ fn a_page_works_from_start_to_finish() {
 
     live.click(page, 10.0, 268.0);
     let path = live.wait("download", |e| match e {
+        Event::NewPage { .. } => panic!("the popup was handed over twice"),
         Event::Download(d) if d.finished.is_some() => {
             assert_eq!((d.finished, d.received), (Some(true), 1000));
             Some(d.path)

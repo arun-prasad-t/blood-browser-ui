@@ -56,8 +56,6 @@ pub struct Address {
     /// The text while the person types; `None` shows where the page is.
     pub editing: Option<String>,
     pub focus: bool,
-    /// Takes the keyboard but keeps the caret after the text, for typing that began elsewhere.
-    pub focus_at_end: bool,
     pub choices: Vec<Choice>,
     pub picked: Option<usize>,
 }
@@ -86,7 +84,8 @@ pub struct App {
     /// Where the page goes, and how far the suggestions push it down.
     pub area: Rect,
     pub push: f32,
-    pub home_text: String,
+    /// Where the suggestions are drawn.
+    pub choices_at: Rect,
     downloads: PathBuf,
     next_id: TabId,
     closed: Vec<SavedTab>,
@@ -136,7 +135,7 @@ impl App {
             sample: Sample::default(),
             area: Rect::ZERO,
             push: 0.0,
-            home_text: String::new(),
+            choices_at: Rect::NOTHING,
             downloads,
             next_id: 0,
             closed: Vec::new(),
@@ -184,6 +183,11 @@ impl App {
 
     pub fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.current]
+    }
+
+    /// Whether the new tab page shows, whose field then does the work of the address bar.
+    pub fn at_home(&self) -> bool {
+        self.tab().url.is_empty() && self.sheet.is_none()
     }
 
     pub fn fast_available(&self) -> bool {
@@ -246,7 +250,6 @@ impl App {
         self.sheet = None;
         self.menu = false;
         self.address = Address::default();
-        self.home_text.clear();
         self.address.focus = self.tab().url.is_empty();
         self.unsaved = true;
     }
@@ -288,6 +291,7 @@ impl App {
         }
         let tab = &mut self.tabs[index];
         tab.view = View::None;
+        tab.leaving = None;
         tab.trail.fresh_view();
         tab.loading = false;
         tab.playing = false;
@@ -345,6 +349,7 @@ impl App {
         }
         let tab = &mut self.tabs[index];
         tab.engine = engine;
+        tab.leaving = tab.full().is_some().then(|| tab.url.clone()).filter(|old| old != url);
         tab.url = url.into();
         tab.title.clear();
         tab.error = None;
@@ -450,6 +455,7 @@ impl App {
             tab.blocked = 0;
         }
         self.tabs[index].notice = notice;
+        self.tabs[index].noticed = Instant::now();
         self.unsaved = true;
     }
 
@@ -477,6 +483,10 @@ impl App {
             return;
         }
         let tab = &mut self.tabs[index];
+        if tab.leaving.as_ref() == Some(&url) {
+            return;
+        }
+        tab.leaving = None;
         if tab.url == url {
             return;
         }
@@ -516,6 +526,10 @@ impl App {
             self.address_changed(id, url);
         }
         let Some(tab) = self.tabs.get_mut(index) else { return };
+        if !on && tab.leaving.take().is_some() {
+            // The view went back to where it was: nothing loaded.
+            tab.error.get_or_insert_with(|| "no answer".into());
+        }
         tab.loading = on;
         if on {
             tab.typed = false;
@@ -572,7 +586,14 @@ impl App {
                         (self.tabs[i].find.current, self.tabs[i].find.total) = (current, total);
                     }
                 }
-                FullEvent::DownloadStarted { url, path, private } => {
+                FullEvent::DownloadStarted { tab, url, path, private } => {
+                    // An address that turns out to be a file leaves the page as it was.
+                    if let Some(tab) = self.index(tab).map(|i| &mut self.tabs[i]) {
+                        if let Some(old) = tab.leaving.take() {
+                            tab.url = old;
+                        }
+                        tab.loading = false;
+                    }
                     self.say(format!("Downloading {}", file_name(&path)));
                     let id = format!("full-{}-{}", now(), path.display());
                     let download = Download { id, url, path, received: 0, total: 0, state: DownloadState::Running, at: now() };
@@ -638,10 +659,16 @@ impl App {
                         None => tab.picture = Some(ctx.load_texture("page", image, TextureOptions::LINEAR)),
                     }
                 }
-                Event::Pointer { page, cursor, link } => {
-                    if let Some(tab) = self.by_page(page) {
-                        tab.cursor = fast::cursor(&cursor);
-                        tab.link = link;
+                Event::Pointer { page, x, y, cursor, link } => {
+                    let Some(tab) = self.by_page(page) else { continue };
+                    tab.cursor = fast::cursor(&cursor);
+                    tab.link = link.clone();
+                    if tab.open_behind == Some((x, y)) {
+                        tab.open_behind = None;
+                        let private = tab.private;
+                        if let Some(url) = link {
+                            self.open(&url, private, true);
+                        }
                     }
                 }
                 Event::Needs { page, need } => {
@@ -871,8 +898,7 @@ impl App {
             Do::Go(url) => {
                 self.sheet = None;
                 self.address = Address::default();
-                self.home_text.clear();
-                self.go(self.current, &url);
+                        self.go(self.current, &url);
                 self.focus_page();
             }
             Do::Open { url, private, behind } => self.open(&url, private, behind),
@@ -987,12 +1013,15 @@ impl App {
         }
         let shortcuts = shortcuts::all();
         ctx.input_mut(|input| {
-            for s in &shortcuts {
-                // `consume_key` lets extra Shift pass, so Ctrl+Shift+T would also open a tab.
-                if input.modifiers.shift == s.modifiers.shift && input.consume_key(s.modifiers, s.key) {
+            // By the modifiers of each event, since a quick press can end before this frame does.
+            input.events.retain(|event| {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
+                let hit = shortcuts.iter().find(|s| s.matches(*key, *modifiers));
+                if let Some(s) = hit {
                     self.todo.push(Do::Shortcut(s.action));
                 }
-            }
+                hit.is_none()
+            });
         });
         self.pick_colors(ctx);
         let title = format!("{} - Light Browser", self.tab().name());
@@ -1004,6 +1033,15 @@ impl App {
             self.save();
         } else if self.unsaved {
             ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        if matches!(self.tab().notice, Some(Notice::Changed { .. })) {
+            // Only confirms what the person just did, so it leaves by itself.
+            let left = Duration::from_secs(12).saturating_sub(self.tab().noticed.elapsed());
+            if left.is_zero() {
+                self.tab_mut().notice = None;
+            } else {
+                ctx.request_repaint_after(left);
+            }
         }
         if let Some((_, since)) = &self.toast {
             let left = Duration::from_secs(4).saturating_sub(since.elapsed());

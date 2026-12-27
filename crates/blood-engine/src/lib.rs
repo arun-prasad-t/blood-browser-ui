@@ -20,8 +20,8 @@ pub enum Event {
     Url { page: PageId, url: String },
     Title { page: PageId, title: String },
     Frame { page: PageId, frame: Frame },
-    /// What is under the pointer: a CSS cursor name, and the link if there is one.
-    Pointer { page: PageId, cursor: String, link: Option<String> },
+    /// What is at a point the pointer was moved to: a CSS cursor name, and the link if there is one.
+    Pointer { page: PageId, x: f64, y: f64, cursor: String, link: Option<String> },
     /// The page shows something fast mode can't or shouldn't handle.
     Needs { page: PageId, need: Need },
     NewPage { page: PageId, url: String },

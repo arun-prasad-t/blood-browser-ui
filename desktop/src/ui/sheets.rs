@@ -153,9 +153,9 @@ impl App {
         let close = Rect::from_center_size(pos2(row.right() - 24.0, y), Vec2::splat(36.0));
         let removed = icon_button_at(ui, close, response.id.with("remove"), icon::close(), remove, c.text).clicked();
         if response.middle_clicked() || (response.clicked() && ui.input(|i| i.modifiers.command)) {
-            self.todo.push(Do::Open { url: url.into(), private: false, behind: true });
+            self.todo.push(Do::Open { url: url.into(), private: self.tab().private, behind: true });
         } else if response.clicked() {
-            self.todo.push(if self.tab().url.is_empty() { Do::Go(url.into()) } else { Do::Open { url: url.into(), private: false, behind: false } });
+            self.todo.push(if self.tab().url.is_empty() { Do::Go(url.into()) } else { Do::Open { url: url.into(), private: self.tab().private, behind: false } });
         }
         removed
     }

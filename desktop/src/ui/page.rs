@@ -8,7 +8,7 @@ use crate::{
     theme::{self, bold, icon},
 };
 use blood_engine::DialogKind;
-use browser_core::{resolve, site_of, EngineKind};
+use browser_core::{site_of, EngineKind};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, Event, EventFilter, FontId, Frame, Key, Layout, Margin, Panel, PointerButton, Rect, RichText,
     Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, Role,
@@ -34,9 +34,11 @@ impl App {
         }
         let area = ui.available_rect_before_wrap();
         self.area = area;
-        self.push = if self.address.editing.is_some() { self.address.choices.len() as f32 * CHOICE_HEIGHT } else { 0.0 };
+        let choices = self.address.choices.len() as f32 * CHOICE_HEIGHT;
+        let open = self.address.editing.is_some() && choices > 0.0;
+        self.push = if open && !self.at_home() { choices + 16.0 } else { 0.0 };
         if self.push > 0.0 {
-            self.push += 16.0;
+            self.choices_at = Rect::from_min_size(area.min, vec2(area.width(), self.push));
         }
         if self.sheet.is_some() {
             self.draw_sheet(ui, area);
@@ -47,21 +49,21 @@ impl App {
         } else if matches!(self.tab().view, View::Fast { .. }) {
             self.draw_fast(ui, area);
         }
-        if self.push > 0.0 {
-            self.draw_choices(ui, area);
+        if open {
+            self.draw_choices(ui);
         }
     }
 
     // Suggestions
 
-    fn draw_choices(&mut self, ui: &mut Ui, area: Rect) {
+    fn draw_choices(&mut self, ui: &mut Ui) {
         let c = self.colors;
         // In its own layer, over the page's picture. Full-mode views are moved down instead.
-        egui::Area::new(egui::Id::unique("choices")).fixed_pos(area.min).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-            let rect = Rect::from_min_size(area.min, vec2(area.width(), self.push));
+        egui::Area::new(egui::Id::unique("choices")).fixed_pos(self.choices_at.min).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            let rect = self.choices_at;
             ui.set_min_size(rect.size());
             ui.painter().rect_filled(rect, RADIUS, c.surface);
-            ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, c.line));
+            ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.0, c.line), StrokeKind::Inside);
             let mut chosen = None;
             for (i, choice) in self.address.choices.iter().enumerate() {
                 let row = Rect::from_min_size(rect.min + vec2(8.0, 8.0 + i as f32 * CHOICE_HEIGHT), vec2(rect.width() - 16.0, CHOICE_HEIGHT));
@@ -140,32 +142,15 @@ impl App {
         let mark = Rect::from_center_size(pos2(rect.left() + 28.0, rect.center().y), Vec2::splat(20.0));
         theme::image(icon::search(), 20.0, c.quiet).paint_at(ui, mark);
         let field = Rect::from_min_max(pos2(mark.right() + 14.0, rect.top()), rect.right_bottom() - vec2(16.0, 0.0));
-        let edit = egui::TextEdit::singleline(&mut self.home_text)
-            .id(egui::Id::unique("home"))
-            .frame(Frame::NONE)
-            .font(FontId::proportional(18.0))
-            .align(egui::Align2::LEFT_CENTER)
-            .hint_text("Search or type an address");
-        let response = ui.put(field, edit);
-        if self.address.focus && self.address.editing.is_none() {
-            self.address.focus = false;
-            response.request_focus();
+        if self.address.editing.is_none() {
+            self.address.editing = Some(String::new());
         }
-        if response.has_focus() {
+        self.edit_address(ui, field);
+        if ui.memory(|m| m.focused()) == Some(egui::Id::unique("address")) {
             ui.painter().rect_stroke(rect, CornerRadius::same(14), Stroke::new(2.0, c.accent), StrokeKind::Inside);
         }
-        if response.changed() && !self.home_text.is_empty() {
-            // Suggestions live under the address bar, so typing moves there.
-            let text = std::mem::take(&mut self.home_text);
-            self.address.choices = self.choices(&text);
-            self.address.editing = Some(text);
-            self.address.focus_at_end = true;
-        }
-        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            if let Some(url) = resolve(&self.home_text, self.store.settings.search) {
-                self.visit(url, false);
-            }
-        }
+        let height = self.address.choices.len() as f32 * CHOICE_HEIGHT + 16.0;
+        self.choices_at = Rect::from_min_size(rect.left_bottom() + vec2(0.0, 6.0), vec2(width, height));
     }
 
     fn draw_pins(&mut self, ui: &mut Ui, width: f32) {
@@ -406,7 +391,6 @@ impl App {
         let css = |p: egui::Pos2| (((p.x - area.left()) / zoom) as f64, ((p.y - area.top()) / zoom) as f64);
         let Some(fast) = &self.fast else { return };
         let engine = &fast.engine;
-        let link = self.tabs[index].link.clone();
         if response.hovered() {
             ui.ctx().set_cursor_icon(self.tabs[index].cursor);
         }
@@ -425,13 +409,14 @@ impl App {
                     }
                     Event::PointerButton { pos, button, pressed, modifiers } if over || !pressed => {
                         let Some(b) = fast::button(button) else { continue };
-                        if let Some(url) = link.clone().filter(|_| button == PointerButton::Middle || modifiers.command) {
+                        let (x, y) = css(pos);
+                        if button == PointerButton::Middle || modifiers.command {
                             if pressed {
-                                open_behind = Some(url);
+                                engine.mouse_move(page, x, y, None, fast::modifiers(modifiers));
+                                open_behind = Some((x, y));
                             }
                             continue;
                         }
-                        let (x, y) = css(pos);
                         let clicks = ui.input(|i| {
                             if i.pointer.button_triple_clicked(button) {
                                 3
@@ -482,9 +467,8 @@ impl App {
             }
             self.tabs[index].typed |= typed;
         }
-        let private = self.tabs[index].private;
-        if let Some(url) = open_behind {
-            self.todo.push(Do::Open { url, private, behind: true });
+        if open_behind.is_some() {
+            self.tabs[index].open_behind = open_behind;
         }
         self.draw_link_target(ui, area, &response);
         self.draw_fast_menu(&response, page);

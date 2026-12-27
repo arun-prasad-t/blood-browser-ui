@@ -220,14 +220,18 @@ impl App {
     fn draw_address(&mut self, ui: &mut Ui) {
         let c = self.colors;
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-        let start = response.clicked() || (self.address.focus && !self.tab().url.is_empty());
+        let home = self.at_home();
+        if home && response.clicked() {
+            self.address.focus = true;
+        }
+        let start = !home && (response.clicked() || self.address.focus);
         if self.address.editing.is_none() && start {
             self.address.editing = Some(self.tab().url.clone());
             self.address.focus = true;
             self.address.choices.clear();
             self.address.picked = None;
         }
-        let editing = self.address.editing.is_some();
+        let editing = self.address.editing.is_some() && !home;
         ui.painter().rect_filled(rect, RADIUS, c.surface);
         if editing {
             ui.painter().rect_stroke(rect, RADIUS, Stroke::new(2.0, c.accent), StrokeKind::Inside);
@@ -267,10 +271,10 @@ impl App {
         response.on_hover_cursor(egui::CursorIcon::Text);
     }
 
-    fn edit_address(&mut self, ui: &mut Ui, field: Rect) {
+    pub(super) fn edit_address(&mut self, ui: &mut Ui, field: Rect) {
         let c = self.colors;
         let mut text = self.address.editing.clone().unwrap_or_default();
-        let id = ui.scope_id().with("address");
+        let id = egui::Id::unique("address");
         // Taken before the field sees them.
         let (down, up, escape) = ui.input_mut(|i| {
             (
@@ -292,11 +296,7 @@ impl App {
             self.address.focus = false;
             self.focus_window();
             response.request_focus();
-            select(ui, id, 0..text.chars().count());
-        }
-        if std::mem::take(&mut self.address.focus_at_end) {
-            response.request_focus();
-            select(ui, id, text.chars().count()..text.chars().count());
+            select_all(ui, id, &text);
         }
         if response.changed() {
             self.address.picked = None;
@@ -329,7 +329,11 @@ impl App {
             self.address = Default::default();
             self.focus_page();
         } else if response.lost_focus() && !self.pointer_over_choices(ui) {
-            self.address = Default::default();
+            if self.at_home() {
+                self.address.choices.clear();
+            } else {
+                self.address = Default::default();
+            }
         }
     }
 
@@ -371,8 +375,7 @@ impl App {
     }
 
     fn pointer_over_choices(&self, ui: &Ui) -> bool {
-        let list = Rect::from_min_size(self.area.min, vec2(self.area.width(), self.push));
-        ui.input(|i| i.pointer.interact_pos().is_some_and(|p| list.contains(p)))
+        !self.address.choices.is_empty() && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| self.choices_at.contains(p)))
     }
 
     pub(super) fn draw_menu(&mut self, ui: &mut Ui) {
@@ -436,9 +439,9 @@ impl App {
     }
 }
 
-fn select(ui: &Ui, id: egui::Id, range: std::ops::Range<usize>) {
+fn select_all(ui: &Ui, id: egui::Id, text: &str) {
     use egui::text::{CCursor, CCursorRange};
     let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(range.start), CCursor::new(range.end))));
+    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
     state.store(ui.ctx(), id);
 }

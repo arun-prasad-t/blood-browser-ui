@@ -75,6 +75,12 @@ pub fn all() -> Vec<Shortcut> {
 }
 
 impl Shortcut {
+    pub fn matches(&self, key: Key, modifiers: Modifiers) -> bool {
+        // Many keyboards need Shift to type a plus.
+        let shift = modifiers.shift == self.modifiers.shift || key == Key::Plus;
+        key == self.key && shift && modifiers.matches_logically(self.modifiers)
+    }
+
     /// The form the script in full-mode pages compares keys with, such as `ctrl+shift+KeyT`.
     pub fn page_name(&self) -> String {
         let mut name = String::new();
@@ -127,6 +133,15 @@ mod tests {
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count);
+    }
+
+    #[test]
+    fn extra_shift_is_another_shortcut() {
+        let find = |key, m| all().into_iter().find(|s| s.matches(key, m)).map(|s| s.action);
+        assert_eq!(find(Key::T, Modifiers::COMMAND), Some(Action::NewTab));
+        assert_eq!(find(Key::T, Modifiers::COMMAND | Modifiers::SHIFT), Some(Action::ReopenTab));
+        assert_eq!(find(Key::Plus, Modifiers::COMMAND | Modifiers::SHIFT), Some(Action::ZoomIn));
+        assert_eq!(find(Key::T, Modifiers::NONE), None);
     }
 
     #[cfg(not(target_os = "macos"))]

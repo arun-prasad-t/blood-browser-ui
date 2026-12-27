@@ -28,7 +28,7 @@ pub enum FullEvent {
     Typed { tab: TabId },
     Playing { tab: TabId, on: bool },
     Found { tab: TabId, current: u32, total: u32 },
-    DownloadStarted { url: String, path: PathBuf, private: bool },
+    DownloadStarted { tab: TabId, url: String, path: PathBuf, private: bool },
     DownloadDone { url: String, ok: bool },
 }
 
@@ -140,7 +140,7 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
         .with_download_started_handler(move |url, path| {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             *path = free_path(&folder.join(safe_name(&name)));
-            started.send(FullEvent::DownloadStarted { url, path: path.clone(), private });
+            started.send(FullEvent::DownloadStarted { tab, url, path: path.clone(), private });
             true
         })
         .with_download_completed_handler(move |url, _, ok| done.send(FullEvent::DownloadDone { url, ok }));

@@ -2,7 +2,7 @@ use crate::{process, DialogKind, Download, Event, Frame, Modifiers, MouseButton,
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -37,7 +37,7 @@ enum Pending {
     Navigate(PageId, String),
     History(PageId, i64),
     Picture(PageId),
-    Pointer(PageId),
+    Pointer(PageId, f64, f64),
     Find(PageId),
     Copy,
 }
@@ -70,6 +70,8 @@ struct Shared {
     next_page: PageId,
     pending: HashMap<u64, Pending>,
     pages: HashMap<PageId, Page>,
+    /// Pages opened by other pages, already handed over and about to close.
+    handed_over: HashSet<String>,
     /// `None`: not asked for. `Some("")`: on its way.
     private_context: Option<String>,
     downloads: HashMap<String, Download>,
@@ -96,6 +98,7 @@ impl Engine {
             next_page: 0,
             pending: HashMap::new(),
             pages: HashMap::new(),
+            handed_over: HashSet::new(),
             private_context: None,
             downloads: HashMap::new(),
             download_dir: options.downloads,
@@ -426,7 +429,7 @@ impl Shared {
             return;
         }
         page.pointer_busy = true;
-        self.call_world(id, &format!("appPointer({x}, {y})"), Some(Pending::Pointer(id)));
+        self.call_world(id, &format!("appPointer({x}, {y})"), Some(Pending::Pointer(id, x, y)));
     }
 
     fn page_of(&self, session: &str) -> Option<PageId> {
@@ -499,7 +502,7 @@ impl Shared {
                 }
                 return result["data"].as_str().map(|d| (id, d.to_string()));
             }
-            Pending::Pointer(id) => {
+            Pending::Pointer(id, at_x, at_y) => {
                 let page = self.pages.get_mut(&id)?;
                 page.pointer_busy = false;
                 if let Some((x, y)) = page.pointer_next.take() {
@@ -508,7 +511,7 @@ impl Shared {
                 let value = &result["result"]["value"];
                 if let Some(cursor) = value["cursor"].as_str() {
                     let link = value["link"].as_str().map(String::from);
-                    self.emit(Event::Pointer { page: id, cursor: cursor.into(), link });
+                    self.emit(Event::Pointer { page: id, x: at_x, y: at_y, cursor: cursor.into(), link });
                 }
             }
             Pending::Find(page) => {
@@ -624,6 +627,9 @@ impl Shared {
         let url = text(&info["url"]);
         if info["type"] == "page" && !url.is_empty() && url != "about:blank" {
             if let Some(opener) = info["openerId"].as_str().and_then(|o| self.page_of_target(o)) {
+                if !self.handed_over.insert(target.clone()) {
+                    return;
+                }
                 self.send("Target.closeTarget", json!({ "targetId": target }), None, None);
                 self.emit(Event::NewPage { page: opener, url });
             }
