@@ -91,9 +91,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let folder = match smoke {
-        Some(_) => std::env::temp_dir().join(format!("flitwing-smoke-{}", std::process::id())),
-        None => data_dir(),
+    // `--try-addons PAGE FILE...` adds the files without asking, in a new profile, for tests.
+    let trying = addresses.first().is_some_and(|a| a == "--try-addons");
+    let addons = if trying { addresses.split_off(addresses.len().min(2)) } else { Vec::new() };
+    if trying {
+        addresses.remove(0);
+    }
+    let folder = match smoke.is_some() || trying {
+        true => std::env::temp_dir().join(format!("flitwing-smoke-{}", std::process::id())),
+        false => data_dir(),
     };
     let store = Store::open(folder)?;
     let lock = File::create(store.dir().join("lock"))?;
@@ -119,7 +125,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    let create: eframe::AppCreator = Box::new(move |cc| Ok(Box::new(Window { app: App::new(&cc.egui_ctx, store, downloads, addresses)?, smoke })));
+    let create: eframe::AppCreator = Box::new(move |cc| {
+        let mut app = App::new(&cc.egui_ctx, store, downloads, addresses)?;
+        for file in addons {
+            app.addons.offer_file(file.as_ref());
+            app.addons.answer(true);
+        }
+        Ok(Box::new(Window { app, smoke }))
+    });
     run(options, create)?;
     drop(lock);
     Ok(())

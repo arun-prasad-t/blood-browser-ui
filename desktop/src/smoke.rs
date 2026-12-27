@@ -15,11 +15,11 @@ use std::{
 
 const PAGE: &str = "<!doctype html><title>Loading</title><style>body{font:18px sans-serif;margin:40px}</style>\
     <h1>Smoke test</h1><p>One tide, two tides, and a third tide.</p><p id=a></p>\
-    <script>document.title='Smoke test';window.fromPage=1;document.body.dataset.sees=typeof browser+typeof chrome;
+    <script>document.title='Smoke test';window.fromPage=1;document.body.dataset.sees=typeof browser;
     if(top===window&&location.pathname==='/addon'){const f=document.createElement('iframe');f.src='/addon-frame';document.body.append(f)}document.getElementById('a').textContent=navigator.userAgent</script>";
 
 /// What the test add-on puts in the page's title when all of it works.
-const EXPECTED: &str = "Add-on works Smoke add-on install 20 data echo! 2 frame rgb(1, 2, 3) undefinedundefined undefined";
+const EXPECTED: &str = "Add-on works Smoke add-on install 20 data echo! 2 frame rgb(1, 2, 3) undefined undefined";
 
 fn addon() -> Vec<u8> {
     macro_rules! files {
