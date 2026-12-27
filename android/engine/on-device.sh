@@ -30,6 +30,15 @@ pipe() {
     messages | run-as $app sh -c "BLOOD_PROGRAM=$program exec $program --remote-debugging-pipe --no-startup-window --process-per-page 3<&0 4>&1 </dev/null"
 }
 
-watch version run-as $app "$program" version
-watch text run-as $app "$program" text 'data:text/html,<h1>Hello from Android</h1>'
-watch pipe pipe
+which strace simpleperf gdbserver debuggerd
+pipe >/data/local/tmp/out.txt 2>/data/local/tmp/err.txt &
+sleep 4
+for pid in $(pgrep -f "$program"); do
+    echo "-- $pid $(tr '\0' ' ' </proc/$pid/cmdline | cut -c1-300)"
+    ls -l /proc/$pid/fd /proc/$pid/exe
+    for t in /proc/$pid/task/*; do echo "$(cat $t/comm) $(cut -d' ' -f3,14,15 $t/stat) $(cat $t/wchan) $(cat $t/syscall)"; done
+    timeout 3 strace -f -tt -p $pid 2>&1 | head -60
+    debuggerd -b $pid 2>&1 | head -60
+done
+sleep 8
+echo; echo "== out"; cat /data/local/tmp/out.txt; echo; echo "== err"; cat /data/local/tmp/err.txt

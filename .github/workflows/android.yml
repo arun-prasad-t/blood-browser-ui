@@ -1,7 +1,7 @@
 name: Android
 on:
   push:
-    paths: ["android/**", "crates/core/data/**", ".github/workflows/android.yml"]
+    paths: ["android/**", "!android/engine/on-device.sh", "!android/engine/probe.sh", "crates/core/data/**", ".github/workflows/android.yml"]
   workflow_dispatch:
 permissions:
   contents: read
