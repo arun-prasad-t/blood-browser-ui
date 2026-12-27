@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.net.Uri
@@ -42,8 +43,10 @@ import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
@@ -146,19 +149,39 @@ class BrowserTest {
         return found
     }
 
-    /** Waits for the page on top by its title. The app is asked, because newer web views don't tell theirs to tests. */
-    private fun page(title: String) = page(title.toPattern(java.util.regex.Pattern.LITERAL))
-    private fun page(title: java.util.regex.Pattern) = until("The page $title is open") {
-        fun webViews(view: View): List<WebView> = when {
-            view is WebView -> listOf(view)
-            view is ViewGroup -> (0 until view.childCount).flatMap { webViews(view.getChildAt(it)) }
+    /** The web view on top. Call it on the app's own thread. */
+    private fun top(): WebView? {
+        fun webViews(view: View): List<WebView> = when (view) {
+            is WebView -> listOf(view)
+            is ViewGroup -> (0 until view.childCount).flatMap { webViews(view.getChildAt(it)) }
             else -> emptyList()
         }
-        device.hasObject(By.clazz("android.webkit.WebView")) && onMain {
-            val screen = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).firstOrNull()
-            val top = screen?.let { webViews(it.window.decorView).lastOrNull { v -> v.isShown && v.getGlobalVisibleRect(android.graphics.Rect()) } }
-            top != null && title.matcher(top.title.orEmpty()).matches()
+        val screen = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).firstOrNull() ?: return null
+        return webViews(screen.window.decorView).lastOrNull { it.isShown && it.getGlobalVisibleRect(Rect()) }
+    }
+
+    /** Waits for a page by its title. The app is asked, because newer web views don't tell theirs to tests. */
+    private fun page(title: String) = page(title.toPattern(java.util.regex.Pattern.LITERAL))
+    private fun page(title: java.util.regex.Pattern) = until("The page $title is open") {
+        device.hasObject(By.clazz("android.webkit.WebView")) && onMain { title.matcher(top()?.title.orEmpty()).matches() }
+    }
+
+    /** Taps the switch in the ad blocker's pop-up once it shows the site. What it says isn't always told to tests either. */
+    private fun tapInPopup() {
+        var at = ""
+        until("The pop-up shows the site") {
+            val answer = CompletableFuture<String>()
+            onMain {
+                top()?.evaluateJavascript("(()=>{const b=document.getElementById('on');if(!b||!document.getElementById('site').textContent)return'';const r=b.getBoundingClientRect();return(r.x+r.width/2)+' '+(r.y+r.height/2)})()") { answer.complete(it) } ?: answer.complete("")
+            }
+            at = answer.get(10, TimeUnit.SECONDS).trim('"')
+            ' ' in at
         }
+        picture("addon-popup")
+        Thread.sleep(500) // Its switch works a moment after it is drawn.
+        val (x, y) = at.split(' ').map { it.toFloat() * context.resources.displayMetrics.density }
+        val corner = IntArray(2).also { onMain { top()!!.getLocationOnScreen(it) } }
+        device.click((corner[0] + x).toInt(), (corner[1] + y).toInt())
     }
 
     private fun menu(entry: String) {
@@ -524,14 +547,12 @@ class BrowserTest {
         find(By.text("Ad blocker")).click()
         val ads = { app.addons.blocks("https://doubleclick.net/ad.js", "127.0.0.1", false) }
         assertTrue("Ads are blocked before", ads())
-        find(By.text("Block ads on this site"))
-        picture("addon-popup")
-        find(By.text("Block ads on this site")).click()
+        tapInPopup()
         until("Ads are allowed here") { !ads() }
         page("Page one")
         menu("Extensions")
         find(By.text("Ad blocker")).click()
-        find(By.text("Block ads on this site")).click()
+        tapInPopup()
         until("Ads are blocked again") { ads() }
         menu("Extensions")
         find(By.text("All extensions")).click()
