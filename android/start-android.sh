@@ -4,14 +4,17 @@
 # Now and then it stops or hangs while it boots, so it gets three tries.
 set -uo pipefail
 sudo modprobe binder_linux
-# Android 13 looks for one, and on machines without it has stopped with "boringssl-self-check-failed".
-sudo modprobe virtio-rng || true
-lscpu | grep "Model name"
-ls -l /dev/hwrng
+lscpu | grep -E "Model name|op-mode"
+image=$1.0.0_64only-latest
+if [ "$1" -lt 12 ]; then
+    # Older ones only come with 32-bit programs too. Some of GitHub's machines can't run those by themselves.
+    image=$1.0.0-latest
+    lscpu | grep -q 32-bit || docker run --rm --privileged tonistiigi/binfmt --install arm
+fi
 for try in 1 2 3; do
     docker rm -f android >/dev/null 2>&1
     adb disconnect >/dev/null 2>&1
-    docker run -itd --privileged --name android -p 5555:5555 "redroid/redroid:$1.0.0-latest" \
+    docker run -itd --privileged --name android -p 5555:5555 "redroid/redroid:$image" \
         androidboot.redroid_gpu_mode=guest androidboot.redroid_width=1080 androidboot.redroid_height=2400 androidboot.redroid_dpi=420 || exit 1
     for _ in $(seq 45); do
         adb connect "$ANDROID_SERIAL" >/dev/null
