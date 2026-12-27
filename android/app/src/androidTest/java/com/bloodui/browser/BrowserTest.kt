@@ -82,7 +82,7 @@ class BrowserTest {
 
     private fun find(what: BySelector, seconds: Long = 15): UiObject2 {
         val found = device.wait(Until.findObject(what), seconds * 1000)
-        if (found == null) picture("missing")
+        if (found == null) picture("missing-${++missing}")
         assertNotNull("Not on the screen: $what", found)
         return found
     }
@@ -102,6 +102,10 @@ class BrowserTest {
         device.waitForIdle(1000)
         ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation
             .executeShellCommand("screencap -p /data/local/tmp/shots/$name.png")).use { it.readBytes() }
+    }
+
+    private companion object {
+        var missing = 0
     }
 
     private fun title() = app.store.history().firstOrNull()?.title
