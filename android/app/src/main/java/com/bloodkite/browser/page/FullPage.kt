@@ -134,7 +134,7 @@ class FullPage(
             }
         }
         applySettings()
-        if (addon != null) Channel.own(view, addon) { text, respond -> addons.hear(addon, "page", tab, text, respond) } else renewAddons()
+        if (addon == null) renewAddons() else if (Channel.works) Channel.own(view, addon) { text, respond -> addons.hear(addon, "page", tab, text, respond) }
     }
 
     override fun runAddon(addon: String, world: String?, script: String) {

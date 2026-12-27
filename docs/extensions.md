@@ -26,13 +26,15 @@ document.documentElement.style.fontSize = '120%';
 
 In the PC app, open **Extensions** (Ctrl+Shift+A), type the path of the folder and press **Add**, or drop the folder on that page. After a change, press **Load again** next to it, then reload the page you test with. Give your extension an id, as above. Without one, two extensions of the same name count as one.
 
+In the Android app, choose **Extensions** in the menu, then **All extensions** if it is listed, and **Add from a file**. It takes packed files only, so zip the folder first.
+
 To share it, zip the *contents* of the folder, so that `manifest.json` is at the top, and name it `.zip` or `.xpi`. People add the file in the same place. `.crx` files work too.
 
 To see what your extension says, start the app from a terminal with `ADDON_LOG=1`. It prints every call and answer, and on Linux the console too.
 
 ## Where scripts run
 
-The browser has two engines. In **full mode** pages use the web engine of the system: WebKit on Linux and macOS, WebView2 on Windows. In **fast mode** they use Blood. Extensions run in both without knowing which. Background pages, pop-ups and option pages always use the system's engine.
+The browser has two engines. In **full mode** pages use the web engine of the system: WebKit on Linux and macOS, WebView2 on Windows, WebView on Android. In **fast mode** they use Blood. Extensions run in both without knowing which. Background pages, pop-ups and option pages always use the system's engine.
 
 What to watch for on Blood pages:
 
@@ -40,6 +42,13 @@ What to watch for on Blood pages:
 - JavaScript is much slower there. Do little on each page, and use CSS or blocking rules where they are enough.
 - Between frames, use `runtime.sendMessage`. `top.postMessage` can be missing in extension scripts.
 - To add a style sheet, use `document.adoptedStyleSheets.push(sheet)`. Copying the list with `[...document.adoptedStyleSheets]` can fail.
+
+On Android:
+
+- Scripts in full mode need a version of Android System WebView from 2026 or later. With an older one only blocking rules work, and the app says so.
+- Extensions may be stopped while the app is out of sight.
+- A pop-up opens at the bottom of the screen, as wide as its page asks for but never wider than the phone.
+- `tabs.setZoom` does nothing yet, and icons made as SVG aren't shown in the app's own lists.
 
 ## What works
 
@@ -63,7 +72,7 @@ Not there yet: `webRequest` (its events never happen), `cookies`, `identity`, `n
 
 - Rules in files that this browser can't follow are left out. The functions that add rules refuse them with a reason.
 - `redirect`, `modifyHeaders`, `regexFilter` and `excludedRequestDomains` aren't supported.
-- On Windows and on Blood pages, the engine only sees addresses. Rules with `resourceTypes` or `excludedResourceTypes` do nothing there, and neither do `urlFilter` rules with `domainType`. An `allow` rule counts there if it has `requestDomains` or only `initiatorDomains`.
+- On Windows, on Android and on Blood pages, the engine only sees addresses. Rules with `resourceTypes` or `excludedResourceTypes` do nothing there, and neither do `urlFilter` rules with `domainType`, except on Android in full mode. An `allow` rule counts there if it has `requestDomains` or only `initiatorDomains`.
 - A page that someone opens on purpose isn't blocked by `requestDomains`, only what other pages load from there.
 
 ## Extensions made by us
