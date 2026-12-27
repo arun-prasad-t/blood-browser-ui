@@ -61,7 +61,7 @@ class BrowserTest {
             <button onclick="this.textContent='Pressed';fetch('/pressed?yes');setTimeout(()=>fetch('/height?'+this.offsetHeight),500)">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
         "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
         "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
-        "/cookie" to "<title>Cookie page</title><h1 id=h></h1><script>h.textContent='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
+        "/cookie" to "<h1 id=h></h1><script>h.textContent=document.title='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
     )
 
     private val server = ServerSocket(0)
@@ -237,9 +237,9 @@ class BrowserTest {
     @Test fun f_privateTabsKeepNothing() {
         assumeTrue("This WebView is too old for private tabs", com.bloodui.browser.page.FullPage.privateTabsSupported())
         open("/cookie")
-        find(By.text("Cookie none"))
+        page("Cookie none")
         menu("Reload")
-        find(By.text("Cookie seen=yes"))
+        page("Cookie seen=yes")
         val before = app.store.history().size
         menu("New private tab")
         find(By.text("This tab forgets everything when you close it"))
@@ -251,11 +251,11 @@ class BrowserTest {
         Thread.sleep(1500)
         device.pressEnter()
         // Neither the ordinary cookie nor a history entry.
-        find(By.text("Cookie none"))
+        page("Cookie none")
         picture("private-page")
         assertEquals(before, app.store.history().size)
         find(By.desc("1 tab open")).click()
-        find(By.desc("Close Cookie page")).click()
+        find(By.desc("Close Cookie none")).click()
         find(By.desc(java.util.regex.Pattern.compile("Your tabs|New tab")), 5)
     }
 
