@@ -1,0 +1,764 @@
+use crate::{process, DialogKind, Download, Event, Frame, Modifiers, MouseButton, Need, PageId};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::Child,
+    sync::{mpsc, Arc, Mutex, MutexGuard},
+    thread,
+};
+
+const WORLD: &str = "app";
+const PAGE_SCRIPT: &str = include_str!("page.js");
+
+pub struct Options {
+    pub program: PathBuf,
+    /// Cookies and local storage of normal pages are kept here.
+    pub profile: PathBuf,
+    pub downloads: PathBuf,
+    /// URL patterns that are never requested, such as `*://*.ads.example/*`.
+    pub blocked: Vec<String>,
+}
+
+/// Handle to the running program. Dropping it ends the program and all its pages.
+pub struct Engine {
+    shared: Arc<Mutex<Shared>>,
+    child: Child,
+}
+
+/// What an answer is for.
+enum Pending {
+    PrivateContext,
+    Target(PageId),
+    Attach(PageId),
+    Navigate(PageId, String),
+    History(PageId, i64),
+    Picture(PageId),
+    Pointer(PageId),
+    Find(PageId),
+    Copy,
+}
+
+#[derive(Default)]
+struct Page {
+    private: bool,
+    target: String,
+    session: String,
+    /// The isolated world of the top frame, where `page.js` lives.
+    world: Option<i64>,
+    main_frame: String,
+    /// Sent once the page is attached.
+    waiting: Vec<(&'static str, Value, Option<Pending>)>,
+    visible: bool,
+    /// A picture was asked for and hasn't come.
+    capturing: bool,
+    /// Something changed since that picture was asked for.
+    stale: bool,
+    wheel: Option<(f64, f64, f64, f64)>,
+    pointer_busy: bool,
+    pointer_next: Option<(f64, f64)>,
+    url: String,
+    title: String,
+}
+
+struct Shared {
+    commands: Option<File>,
+    next_id: u64,
+    next_page: PageId,
+    pending: HashMap<u64, Pending>,
+    pages: HashMap<PageId, Page>,
+    /// `None`: not asked for. `Some("")`: on its way.
+    private_context: Option<String>,
+    downloads: HashMap<String, Download>,
+    download_dir: PathBuf,
+    blocked: Vec<String>,
+    events: mpsc::Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Engine {
+    pub fn start(options: Options, wake: impl Fn() + Send + Sync + 'static) -> io::Result<(Self, mpsc::Receiver<Event>)> {
+        fs::create_dir_all(&options.profile)?;
+        let args = [
+            "--remote-debugging-pipe".to_string(),
+            "--no-startup-window".into(),
+            "--process-per-page".into(),
+            format!("--user-data-dir={}", options.profile.display()),
+        ];
+        let started = process::start(&options.program, &args)?;
+        let (events, receiver) = mpsc::channel();
+        let shared = Arc::new(Mutex::new(Shared {
+            commands: Some(started.commands),
+            next_id: 0,
+            next_page: 0,
+            pending: HashMap::new(),
+            pages: HashMap::new(),
+            private_context: None,
+            downloads: HashMap::new(),
+            download_dir: options.downloads,
+            blocked: options.blocked,
+            events,
+            wake: Arc::new(wake),
+        }));
+        {
+            let mut s = shared.lock().unwrap();
+            s.send("Target.setDiscoverTargets", json!({ "discover": true }), None, None);
+            s.allow_downloads(None);
+        }
+        let reader = shared.clone();
+        thread::Builder::new().name("blood-reader".into()).spawn(move || read(started.answers, &reader))?;
+        Ok((Self { shared, child: started.child }, receiver))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Opens a page that starts visible. Private pages share one store, which is dropped with the last of them.
+    pub fn open(&self, url: &str, private: bool, width: u32, height: u32, scale: f64) -> PageId {
+        let mut s = self.lock();
+        s.next_page += 1;
+        let id = s.next_page;
+        let mut page = Page { private, visible: true, ..Page::default() };
+        page.waiting = vec![
+            ("Page.enable", json!({}), None),
+            ("Runtime.enable", json!({}), None),
+            ("Network.enable", json!({}), None),
+            ("Inspector.enable", json!({}), None),
+            ("Runtime.addBinding", json!({ "name": "appTell", "executionContextName": WORLD }), None),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": PAGE_SCRIPT, "worldName": WORLD }), None),
+            ("Network.setBlockedURLs", json!({ "urls": s.blocked }), None),
+            ("Emulation.setDeviceMetricsOverride", metrics(width, height, scale), None),
+            ("Page.navigate", json!({ "url": url }), Some(Pending::Navigate(id, url.into()))),
+            ("Page.startScreencast", json!({ "format": "png" }), None),
+        ];
+        page.url = url.into();
+        s.pages.insert(id, page);
+        if !private {
+            s.create_target(id, None);
+        } else {
+            match s.private_context.clone() {
+                None => {
+                    s.private_context = Some(String::new());
+                    s.send("Target.createBrowserContext", json!({}), None, Some(Pending::PrivateContext));
+                }
+                Some(context) if context.is_empty() => {}
+                Some(context) => s.create_target(id, Some(context)),
+            }
+        }
+        id
+    }
+
+    pub fn close(&self, page: PageId) {
+        let mut s = self.lock();
+        let Some(gone) = s.pages.remove(&page) else { return };
+        if !gone.target.is_empty() {
+            s.send("Target.closeTarget", json!({ "targetId": gone.target }), None, None);
+        }
+        if gone.private && !s.pages.values().any(|p| p.private) {
+            if let Some(context) = s.private_context.take_if(|c| !c.is_empty()) {
+                s.send("Target.disposeBrowserContext", json!({ "browserContextId": context }), None, None);
+            }
+        }
+    }
+
+    pub fn navigate(&self, page: PageId, url: &str) {
+        self.lock().page_send(page, "Page.navigate", json!({ "url": url }), Some(Pending::Navigate(page, url.into())));
+    }
+
+    pub fn reload(&self, page: PageId) {
+        self.lock().page_send(page, "Page.reload", json!({}), None);
+    }
+
+    pub fn stop(&self, page: PageId) {
+        self.lock().page_send(page, "Page.stopLoading", json!({}), None);
+    }
+
+    /// Moves through the page's history: -1 is back, 1 is forward.
+    pub fn go(&self, page: PageId, steps: i64) {
+        self.lock().page_send(page, "Page.getNavigationHistory", json!({}), Some(Pending::History(page, steps)));
+    }
+
+    /// Hidden pages send no pictures.
+    pub fn set_visible(&self, page: PageId, visible: bool) {
+        let mut s = self.lock();
+        let Some(p) = s.pages.get_mut(&page) else { return };
+        if p.visible == visible {
+            return;
+        }
+        p.visible = visible;
+        if visible {
+            s.page_send(page, "Page.startScreencast", json!({ "format": "png" }), None);
+            s.capture(page);
+        } else {
+            s.page_send(page, "Page.stopScreencast", json!({}), None);
+        }
+    }
+
+    /// Size in CSS pixels, and device pixels for each of them.
+    pub fn resize(&self, page: PageId, width: u32, height: u32, scale: f64) {
+        let mut s = self.lock();
+        s.page_send(page, "Emulation.setDeviceMetricsOverride", metrics(width, height, scale), None);
+        s.capture(page);
+    }
+
+    pub fn mouse_move(&self, page: PageId, x: f64, y: f64, held: Option<MouseButton>, modifiers: Modifiers) {
+        let mut s = self.lock();
+        let params = json!({ "type": "mouseMoved", "x": x, "y": y, "button": button_name(held),
+            "buttons": held.map_or(0, button_bit), "modifiers": modifiers.bits() });
+        s.page_send(page, "Input.dispatchMouseEvent", params, None);
+        s.look_at(page, x, y);
+        if held.is_some() {
+            s.capture(page);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mouse_button(&self, page: PageId, x: f64, y: f64, button: MouseButton, down: bool, clicks: u32, modifiers: Modifiers) {
+        let mut s = self.lock();
+        let params = json!({ "type": if down { "mousePressed" } else { "mouseReleased" }, "x": x, "y": y,
+            "button": button_name(Some(button)), "buttons": if down { button_bit(button) } else { 0 },
+            "clickCount": clicks, "modifiers": modifiers.bits() });
+        s.page_send(page, "Input.dispatchMouseEvent", params, None);
+        s.capture(page);
+    }
+
+    /// Scrolls by CSS pixels; positive `dy` goes down. Steps that come faster than pictures are added up.
+    pub fn wheel(&self, page: PageId, x: f64, y: f64, dx: f64, dy: f64) {
+        let mut s = self.lock();
+        let Some(p) = s.pages.get_mut(&page) else { return };
+        let (_, _, old_dx, old_dy) = p.wheel.unwrap_or_default();
+        p.wheel = Some((x, y, old_dx + dx, old_dy + dy));
+        s.capture(page);
+    }
+
+    /// Presses and releases a key. `text` is what it types, if anything.
+    pub fn key(&self, page: PageId, key: &str, code: &str, number: u32, text: Option<&str>, modifiers: Modifiers) {
+        let mut s = self.lock();
+        let mut params = json!({ "type": if text.is_some() { "keyDown" } else { "rawKeyDown" }, "key": key, "code": code,
+            "windowsVirtualKeyCode": number, "modifiers": modifiers.bits() });
+        if let Some(text) = text {
+            params["text"] = text.into();
+        }
+        s.page_send(page, "Input.dispatchKeyEvent", params, None);
+        let up = json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": number, "modifiers": modifiers.bits() });
+        s.page_send(page, "Input.dispatchKeyEvent", up, None);
+        s.capture(page);
+    }
+
+    /// Types or pastes text at the caret.
+    pub fn insert_text(&self, page: PageId, text: &str) {
+        let mut s = self.lock();
+        s.page_send(page, "Input.insertText", json!({ "text": text }), None);
+        s.capture(page);
+    }
+
+    /// Asks for the selected text, which arrives as [`Event::Copied`].
+    pub fn copy(&self, page: PageId, cut: bool) {
+        let expression = format!(
+            "(() => {{ const e = document.activeElement; let t = ''; \
+             if (e && 'selectionStart' in e && e.selectionStart !== null) t = e.value.slice(e.selectionStart, e.selectionEnd); \
+             t ||= getSelection().toString(); if ({cut} && t) document.execCommand('delete'); return t; }})()"
+        );
+        let mut s = self.lock();
+        s.page_send(page, "Runtime.evaluate", json!({ "expression": expression, "returnByValue": true }), Some(Pending::Copy));
+        if cut {
+            s.capture(page);
+        }
+    }
+
+    /// Selects the next match, or the first one if `restart` is set. Empty text clears the selection.
+    pub fn find(&self, page: PageId, text: &str, backwards: bool, restart: bool) {
+        let mut s = self.lock();
+        s.call_world(page, &format!("appFind({}, {backwards}, {restart})", json!(text)), Some(Pending::Find(page)));
+        s.capture(page);
+    }
+
+    pub fn choose_option(&self, page: PageId, index: usize) {
+        let mut s = self.lock();
+        s.call_world(page, &format!("appChoose({index})"), None);
+        s.capture(page);
+    }
+
+    pub fn scroll_to(&self, page: PageId, y: f64) {
+        let mut s = self.lock();
+        s.page_send(page, "Runtime.evaluate", json!({ "expression": format!("scrollTo(0, {y})") }), None);
+        s.capture(page);
+    }
+
+    pub fn answer_dialog(&self, page: PageId, accept: bool, text: &str) {
+        let mut s = self.lock();
+        s.page_send(page, "Page.handleJavaScriptDialog", json!({ "accept": accept, "promptText": text }), None);
+        s.capture(page);
+    }
+
+    pub fn cancel_download(&self, id: &str) {
+        self.lock().send("Browser.cancelDownload", json!({ "guid": id }), None, None);
+    }
+
+    /// Forgets the cookies of normal pages.
+    pub fn clear_cookies(&self) {
+        self.lock().send("Storage.clearCookies", json!({}), None, None);
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // The program saves its cookies and ends when its command pipe closes.
+        self.lock().commands = None;
+        for _ in 0..100 {
+            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn metrics(width: u32, height: u32, scale: f64) -> Value {
+    json!({ "width": width.max(1), "height": height.max(1), "deviceScaleFactor": scale, "mobile": false })
+}
+
+fn button_name(button: Option<MouseButton>) -> &'static str {
+    match button {
+        None => "none",
+        Some(MouseButton::Left) => "left",
+        Some(MouseButton::Middle) => "middle",
+        Some(MouseButton::Right) => "right",
+    }
+}
+
+fn button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Right => 2,
+        MouseButton::Middle => 4,
+    }
+}
+
+impl Shared {
+    fn send(&mut self, method: &str, params: Value, session: Option<&str>, pending: Option<Pending>) {
+        self.next_id += 1;
+        let mut message = json!({ "id": self.next_id, "method": method, "params": params });
+        if let Some(session) = session {
+            message["sessionId"] = session.into();
+        }
+        if let Some(pending) = pending {
+            self.pending.insert(self.next_id, pending);
+        }
+        let mut bytes = message.to_string().into_bytes();
+        bytes.push(0);
+        // If the program is gone, the reader notices and reports it.
+        if let Some(commands) = &mut self.commands {
+            let _ = commands.write_all(&bytes);
+        }
+    }
+
+    fn page_send(&mut self, id: PageId, method: &'static str, params: Value, pending: Option<Pending>) {
+        let Some(page) = self.pages.get_mut(&id) else { return };
+        if page.session.is_empty() {
+            page.waiting.push((method, params, pending));
+        } else {
+            let session = page.session.clone();
+            self.send(method, params, Some(&session), pending);
+        }
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+        (self.wake)();
+    }
+
+    fn create_target(&mut self, id: PageId, context: Option<String>) {
+        let mut params = json!({ "url": "about:blank" });
+        if let Some(context) = context {
+            params["browserContextId"] = context.into();
+        }
+        self.send("Target.createTarget", params, None, Some(Pending::Target(id)));
+    }
+
+    fn allow_downloads(&mut self, context: Option<&str>) {
+        let mut params = json!({ "behavior": "allowAndName", "downloadPath": self.download_dir, "eventsEnabled": true });
+        if let Some(context) = context {
+            params["browserContextId"] = context.into();
+        }
+        self.send("Browser.setDownloadBehavior", params, None, None);
+    }
+
+    fn call_world(&mut self, id: PageId, expression: &str, pending: Option<Pending>) {
+        let Some(world) = self.pages.get(&id).and_then(|p| p.world) else { return };
+        let params = json!({ "expression": expression, "contextId": world, "returnByValue": true });
+        self.page_send(id, "Runtime.evaluate", params, pending);
+    }
+
+    /// Asks for a picture, unless one is on its way. Then another follows it.
+    fn capture(&mut self, id: PageId) {
+        let Some(page) = self.pages.get_mut(&id) else { return };
+        if page.capturing || !page.visible || page.session.is_empty() {
+            page.stale = true;
+            return;
+        }
+        page.capturing = true;
+        page.stale = false;
+        if let Some((x, y, dx, dy)) = page.wheel.take() {
+            let params = json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy });
+            self.page_send(id, "Input.dispatchMouseEvent", params, None);
+        }
+        self.page_send(id, "Page.captureScreenshot", json!({ "format": "png", "optimizeForSpeed": true }), Some(Pending::Picture(id)));
+    }
+
+    fn look_at(&mut self, id: PageId, x: f64, y: f64) {
+        let Some(page) = self.pages.get_mut(&id) else { return };
+        if page.world.is_none() {
+            return;
+        }
+        if page.pointer_busy {
+            page.pointer_next = Some((x, y));
+            return;
+        }
+        page.pointer_busy = true;
+        self.call_world(id, &format!("appPointer({x}, {y})"), Some(Pending::Pointer(id)));
+    }
+
+    fn page_of(&self, session: &str) -> Option<PageId> {
+        self.pages.iter().find(|(_, p)| p.session == session && !session.is_empty()).map(|(id, _)| *id)
+    }
+
+    fn page_of_target(&self, target: &str) -> Option<PageId> {
+        self.pages.iter().find(|(_, p)| p.target == target && !target.is_empty()).map(|(id, _)| *id)
+    }
+
+    /// Handles an answer. A picture comes back undecoded, so that it can be decoded without the lock.
+    fn answer(&mut self, pending: Pending, message: &Value) -> Option<(PageId, String)> {
+        let result = &message["result"];
+        let failed = message.get("error").is_some();
+        match pending {
+            Pending::PrivateContext => {
+                let context = text(&result["browserContextId"]);
+                self.allow_downloads(Some(&context));
+                self.private_context = Some(context.clone());
+                let waiting: Vec<_> = self.pages.iter().filter(|(_, p)| p.private && p.target.is_empty()).map(|(id, _)| *id).collect();
+                for id in waiting {
+                    self.create_target(id, Some(context.clone()));
+                }
+            }
+            Pending::Target(id) => {
+                let target = text(&result["targetId"]);
+                if failed || target.is_empty() {
+                    self.emit(Event::Crashed { page: id });
+                } else if let Some(page) = self.pages.get_mut(&id) {
+                    page.target = target.clone();
+                    page.main_frame = target.clone();
+                    self.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None, Some(Pending::Attach(id)));
+                } else {
+                    self.send("Target.closeTarget", json!({ "targetId": target }), None, None);
+                }
+            }
+            Pending::Attach(id) => {
+                let session = text(&result["sessionId"]);
+                let Some(page) = self.pages.get_mut(&id) else { return None };
+                if session.is_empty() {
+                    self.emit(Event::Crashed { page: id });
+                    return None;
+                }
+                page.session = session;
+                for (method, params, pending) in std::mem::take(&mut page.waiting) {
+                    self.page_send(id, method, params, pending);
+                }
+                self.emit(Event::Opened { page: id });
+                self.capture(id);
+            }
+            Pending::Navigate(id, url) => {
+                let error = text(&result["errorText"]);
+                // A download, or a load that a newer one replaced, is no failure.
+                if !error.is_empty() && error != "net::ERR_ABORTED" {
+                    self.emit(Event::LoadFailed { page: id, url, error });
+                }
+            }
+            Pending::History(id, steps) => {
+                let entry = result["currentIndex"].as_i64().and_then(|i| usize::try_from(i + steps).ok());
+                let entry = entry.and_then(|i| result["entries"].get(i)).filter(|e| e["url"] != "about:blank");
+                if let Some(entry) = entry {
+                    self.page_send(id, "Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] }), None);
+                }
+            }
+            Pending::Picture(id) => {
+                let page = self.pages.get_mut(&id)?;
+                page.capturing = false;
+                if page.stale {
+                    self.capture(id);
+                }
+                return result["data"].as_str().map(|d| (id, d.to_string()));
+            }
+            Pending::Pointer(id) => {
+                let page = self.pages.get_mut(&id)?;
+                page.pointer_busy = false;
+                if let Some((x, y)) = page.pointer_next.take() {
+                    self.look_at(id, x, y);
+                }
+                let value = &result["result"]["value"];
+                if let Some(cursor) = value["cursor"].as_str() {
+                    let link = value["link"].as_str().map(String::from);
+                    self.emit(Event::Pointer { page: id, cursor: cursor.into(), link });
+                }
+            }
+            Pending::Find(page) => {
+                let value = &result["result"]["value"];
+                let number = |name: &str| value[name].as_u64().unwrap_or(0) as u32;
+                self.emit(Event::Found { page, current: number("current"), total: number("total") });
+            }
+            Pending::Copy => {
+                let copied = text(&result["result"]["value"]);
+                if !copied.is_empty() {
+                    self.emit(Event::Copied { text: copied });
+                }
+            }
+        }
+        None
+    }
+
+    fn event(&mut self, method: &str, params: &Value, session: &str) -> Option<(PageId, String)> {
+        match method {
+            "Target.targetCreated" | "Target.targetInfoChanged" => self.target_info(&params["targetInfo"]),
+            "Target.targetCrashed" => {
+                if let Some(page) = self.page_of_target(&text(&params["targetId"])) {
+                    self.emit(Event::Crashed { page });
+                }
+            }
+            "Browser.downloadWillBegin" | "Browser.downloadProgress" => self.download(params),
+            _ => {
+                let id = self.page_of(session)?;
+                return self.page_event(id, method, params);
+            }
+        }
+        None
+    }
+
+    fn page_event(&mut self, id: PageId, method: &str, params: &Value) -> Option<(PageId, String)> {
+        let page = self.pages.get_mut(&id)?;
+        match method {
+            "Page.frameStartedLoading" if params["frameId"] == *page.main_frame => self.emit(Event::Loading { page: id, on: true }),
+            "Page.frameStoppedLoading" if params["frameId"] == *page.main_frame => {
+                self.emit(Event::Loading { page: id, on: false });
+                self.capture(id);
+            }
+            "Page.frameNavigated" if params["frame"].get("parentId").is_none() => {
+                let frame = &params["frame"];
+                page.main_frame = text(&frame["id"]);
+                let url = text(&frame["url"]) + frame["urlFragment"].as_str().unwrap_or("");
+                self.new_url(id, url);
+            }
+            "Page.navigatedWithinDocument" if params["frameId"] == *page.main_frame => {
+                let url = text(&params["url"]);
+                self.new_url(id, url);
+            }
+            "Runtime.executionContextCreated" => {
+                let context = &params["context"];
+                if context["name"] == WORLD && context["auxData"]["frameId"] == *page.main_frame {
+                    page.world = context["id"].as_i64();
+                }
+            }
+            "Runtime.executionContextDestroyed" if params["executionContextId"].as_i64() == page.world => page.world = None,
+            "Runtime.bindingCalled" if params["name"] == "appTell" => {
+                let payload = params["payload"].as_str().and_then(|p| serde_json::from_str::<Value>(p).ok())?;
+                self.told(id, &payload);
+            }
+            "Page.screencastFrame" => {
+                let skip = page.capturing || !page.visible;
+                self.page_send(id, "Page.screencastFrameAck", json!({ "sessionId": params["sessionId"] }), None);
+                if !skip {
+                    return params["data"].as_str().map(|d| (id, d.to_string()));
+                }
+            }
+            "Page.javascriptDialogOpening" => {
+                let kind = match params["type"].as_str() {
+                    Some("confirm") => DialogKind::Confirm,
+                    Some("prompt") => DialogKind::Prompt,
+                    Some("beforeunload") => DialogKind::LeavePage,
+                    _ => DialogKind::Alert,
+                };
+                self.emit(Event::Dialog { page: id, kind, message: text(&params["message"]), input: text(&params["defaultPrompt"]) });
+            }
+            "Network.loadingFailed" => {
+                if params["blockedReason"] == "inspector" {
+                    self.emit(Event::Blocked { page: id });
+                }
+            }
+            "Inspector.targetCrashed" => self.emit(Event::Crashed { page: id }),
+            _ => {}
+        }
+        None
+    }
+
+    fn new_url(&mut self, id: PageId, url: String) {
+        let Some(page) = self.pages.get_mut(&id) else { return };
+        if url != "about:blank" && page.url != url {
+            page.url = url.clone();
+        }
+        if url != "about:blank" {
+            self.emit(Event::Url { page: id, url });
+        }
+    }
+
+    fn target_info(&mut self, info: &Value) {
+        let target = text(&info["targetId"]);
+        if let Some(id) = self.page_of_target(&target) {
+            let title = text(&info["title"]);
+            let page = self.pages.get_mut(&id).expect("just found");
+            if page.title != title {
+                page.title = title.clone();
+                self.emit(Event::Title { page: id, title });
+            }
+            return;
+        }
+        // A page opened another one. Hand its address over and drop it, once the address is known.
+        let url = text(&info["url"]);
+        if info["type"] == "page" && !url.is_empty() && url != "about:blank" {
+            if let Some(opener) = info["openerId"].as_str().and_then(|o| self.page_of_target(o)) {
+                self.send("Target.closeTarget", json!({ "targetId": target }), None, None);
+                self.emit(Event::NewPage { page: opener, url });
+            }
+        }
+    }
+
+    fn told(&mut self, page: PageId, payload: &Value) {
+        let number = |name: &str| payload[name].as_f64().unwrap_or(0.0);
+        match payload["kind"].as_str() {
+            Some("needs") => {
+                let need = if payload["need"] == "password" { Need::Password } else { Need::Media };
+                self.emit(Event::Needs { page, need });
+            }
+            Some("scroll") => self.emit(Event::Scrolled { page, y: number("y") }),
+            Some("select") => {
+                let options = payload["options"].as_array().into_iter().flatten().map(text).collect();
+                let selected = payload["selected"].as_i64().unwrap_or(-1);
+                self.emit(Event::Select { page, x: number("x"), y: number("y"), width: number("width"), options, selected });
+            }
+            _ => {}
+        }
+    }
+
+    fn download(&mut self, params: &Value) {
+        let id = text(&params["guid"]);
+        // The id names a file, so take nothing that could name another folder.
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return;
+        }
+        if let Some(name) = params["suggestedFilename"].as_str() {
+            let path = self.download_dir.join(safe_name(name));
+            let download = Download { id: id.clone(), url: text(&params["url"]), path, received: 0, total: 0, finished: None };
+            self.downloads.insert(id.clone(), download);
+        }
+        let Some(d) = self.downloads.get_mut(&id) else { return };
+        d.received = params["receivedBytes"].as_f64().map_or(d.received, |n| n as u64);
+        d.total = params["totalBytes"].as_f64().map_or(d.total, |n| n as u64);
+        match params["state"].as_str() {
+            Some("completed") => {
+                let path = free_path(&d.path);
+                d.finished = Some(fs::rename(self.download_dir.join(&id), &path).is_ok());
+                d.path = path;
+            }
+            Some("canceled") => d.finished = Some(false),
+            _ => {}
+        }
+        let d = d.clone();
+        if d.finished.is_some() {
+            self.downloads.remove(&id);
+        }
+        self.emit(Event::Download(d));
+    }
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+/// A file name without folders, control characters or a leading dot.
+fn safe_name(name: &str) -> String {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"|?*"#.contains(*c)).take(200).collect();
+    let name = name.trim_matches(['.', ' ']);
+    if name.is_empty() { "download".into() } else { name.into() }
+}
+
+/// `path`, or `name (1).ext` and so on if it is taken.
+fn free_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+    let mut free = path.to_path_buf();
+    let mut n = 0;
+    while free.exists() {
+        n += 1;
+        free = path.with_file_name(format!("{stem} ({n}){extension}"));
+    }
+    free
+}
+
+fn read(answers: File, shared: &Mutex<Shared>) {
+    let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
+    let mut answers = BufReader::with_capacity(1 << 16, answers);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match answers.read_until(0, &mut bytes) {
+            Ok(n) if n > 0 && bytes.pop() == Some(0) => {}
+            _ => break,
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let picture = {
+            let mut s = lock();
+            match message["id"].as_u64() {
+                Some(id) => s.pending.remove(&id).and_then(|p| s.answer(p, &message)),
+                None => s.event(message["method"].as_str().unwrap_or(""), &message["params"], message["sessionId"].as_str().unwrap_or("")),
+            }
+        };
+        if let Some((page, data)) = picture {
+            if let Some(frame) = decode(&data) {
+                lock().emit(Event::Frame { page, frame });
+            }
+        }
+        // One huge message shouldn't hold its memory for good.
+        bytes.shrink_to(1 << 20);
+    }
+    lock().emit(Event::Exited);
+}
+
+fn decode(data: &str) -> Option<Frame> {
+    let bytes = STANDARD.decode(data).ok()?;
+    let mut decoder = png::Decoder::new(io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    pixels.truncate(info.buffer_size());
+    let rgb = match info.color_type {
+        png::ColorType::Rgb => pixels,
+        png::ColorType::Rgba => pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        png::ColorType::Grayscale => pixels.iter().flat_map(|&p| [p; 3]).collect(),
+        png::ColorType::GrayscaleAlpha => pixels.chunks_exact(2).flat_map(|p| [p[0]; 3]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    Some(Frame { width: info.width as usize, height: info.height as usize, rgb })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_names_stay_in_the_folder() {
+        assert_eq!(safe_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_name(r"C:\x\report.pdf"), "report.pdf");
+        assert_eq!(safe_name("..."), "download");
+        assert_eq!(safe_name(".bashrc"), "bashrc");
+    }
+}
