@@ -56,6 +56,11 @@ class FastPage(
     private var pageX = 0f
     private var pageY = 0f
     private var mediaTold = ""
+
+    /** What the last look saw: a count of changes to the page, and its place. */
+    private var seenChanges = -1
+    private var seenX = 0f
+    private var seenY = 0f
     private var history: Pair<Int, List<Int>> = 0 to emptyList()
 
     init {
@@ -105,6 +110,7 @@ class FastPage(
                 pageX = 0f
                 pageY = 0f
                 mediaTold = ""
+                seenChanges = -1
                 view.stopEditing()
                 view.clear()
                 host.onAddress(url)
@@ -170,9 +176,14 @@ class FastPage(
         host.onTitle(page.getString("title"))
         view.pageColor = Color.rgb(page.getInt("r"), page.getInt("g"), page.getInt("b"))
         view.setPageSize(page.getDouble("w").toFloat().coerceAtMost(MAX_WIDTH), page.getDouble("h").toFloat())
-        view.refresh()
         val y = page.getDouble("y").toFloat()
         val x = page.getDouble("x").toFloat()
+        // Scrolling alone also wakes this up, but the pictures of a page that only scrolled are still good.
+        val changes = page.getInt("n")
+        if (changes != seenChanges || x == seenX && y == seenY) view.refresh()
+        seenChanges = changes
+        seenX = x
+        seenY = y
         // The page scrolled itself, to an anchor for example.
         if (abs(y - pageY) > 2 || abs(x - pageX) > 2) view.scrollToCss(x, y)
         pageX = x
@@ -435,12 +446,14 @@ class FastPage(
         const val SETUP = """(()=>{if(top!==self)return;const fix=()=>{for(const e of document.querySelectorAll('body *')){
             const p=getComputedStyle(e).position;if(p==='fixed')e.style.setProperty('position','absolute','important');
             else if(p==='sticky')e.style.setProperty('position','relative','important')}};
-            addEventListener('DOMContentLoaded',fix);addEventListener('load',fix)})()"""
+            addEventListener('DOMContentLoaded',fix);addEventListener('load',fix);
+            const n={n:0};Object.defineProperty(window,'__changes',{value:n});addEventListener('load',()=>n.n++,true);
+            new MutationObserver(()=>n.n++).observe(document,{subtree:true,childList:true,attributes:true,characterData:true})})()"""
 
         const val LOOK = """(()=>{const d=document,r=d.documentElement,b=d.body||r;
             const rgb=e=>{const m=getComputedStyle(e).backgroundColor.match(/[\d.]+/g)||[];return m.length>3&&+m[3]===0?null:m.slice(0,3).map(Number)};
             const c=rgb(b)||rgb(r)||[255,255,255],seen=e=>{const q=e.getBoundingClientRect();return q.width>0&&q.height>0};
-            return JSON.stringify({url:location.href,title:d.title,x:scrollX,y:scrollY,
+            return JSON.stringify({url:location.href,title:d.title,n:window.__changes?__changes.n:0,x:scrollX,y:scrollY,
             w:Math.max(r.scrollWidth,innerWidth),h:Math.max(r.scrollHeight,innerHeight),r:c[0]|0,g:c[1]|0,b:c[2]|0,
             password:[...d.querySelectorAll('input[type=password]')].some(seen),
             media:[...d.querySelectorAll('video,audio[controls]')].some(seen)})})()"""

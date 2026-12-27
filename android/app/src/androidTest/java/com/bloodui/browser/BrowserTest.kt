@@ -172,6 +172,7 @@ class BrowserTest {
     }
 
     @Test fun f_privateTabsKeepNothing() {
+        assumeTrue("This WebView is too old for private tabs", com.bloodui.browser.page.FullPage.privateTabsSupported())
         open("/cookie")
         find(By.text("Cookie none"))
         menu("Reload")

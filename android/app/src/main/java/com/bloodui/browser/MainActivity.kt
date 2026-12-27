@@ -102,6 +102,9 @@ class MainActivity : Activity(), FullPageActivity {
     private val overlays = ArrayList<() -> View>()
     private var sheet = false
     private var typing = false
+
+    /** [address] loses focus while the bar is filled again, which isn't the end of typing. */
+    private var filling = false
     private var searches = emptyList<String>()
 
     private val main = Handler(Looper.getMainLooper())
@@ -200,7 +203,7 @@ class MainActivity : Activity(), FullPageActivity {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_FULLSCREEN or
                 if (tabs.selected.private) EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING else 0
-            setOnFocusChangeListener { _, focused -> if (focused) startTyping() else stopTyping() }
+            setOnFocusChangeListener { _, focused -> if (!filling) post { if (focused) startTyping() else if (!hasFocus()) stopTyping() } }
             setOnEditorActionListener { _, action, event ->
                 if (action == EditorInfo.IME_ACTION_GO || event?.action == KeyEvent.ACTION_DOWN) {
                     Address.resolve(text.toString(), store.settings.search)?.let(::go)
@@ -260,6 +263,7 @@ class MainActivity : Activity(), FullPageActivity {
     }
 
     private fun rebuild() {
+        typing = false
         (tabs.selected.page?.view?.parent as? ViewGroup)?.removeAllViews()
         cover.removeAllViews()
         build()
@@ -277,6 +281,7 @@ class MainActivity : Activity(), FullPageActivity {
     private fun fillBar() {
         val tab = tabs.selected
         val colors = kit.colors
+        filling = true
         bar.removeAllViews()
         (address.parent as? ViewGroup)?.removeView(address)
         val icon = when {
@@ -314,16 +319,20 @@ class MainActivity : Activity(), FullPageActivity {
                     minWidth = kit.dp(24)
                     background = kit.shape(0, 7, colors.text, 2)
                 }, FrameLayout.LayoutParams(WRAP_CONTENT, kit.dp(24), Gravity.CENTER))
-                setOnClickListener { openScreen { screens.tabs() } }
+                setOnClickListener { openScreen { tabs() } }
             })
             bar.addView(kit.iconButton(R.drawable.ic_ellipsis_vertical, "Menu") { openSheet { screens.menu(tabs.selected) } })
         }
         bar.setPadding(kit.dp(12), kit.dp(5), kit.dp(6), kit.dp(8))
+        filling = false
     }
 
     private fun showAddress() {
-        fillBar()
-        if (!typing) address.setText(tabs.selected.let { if (it.isStart) "" else Address.display(it.url) })
+        // Filling the bar would close the keyboard under someone's fingers.
+        if (!typing) {
+            fillBar()
+            address.setText(tabs.selected.let { if (it.isStart) "" else Address.display(it.url) })
+        }
         val percent = tabs.selected.progress
         progress.progress = percent
         progress.visibility = if (percent < 100) View.VISIBLE else View.INVISIBLE
@@ -343,10 +352,8 @@ class MainActivity : Activity(), FullPageActivity {
         address.post { getSystemService(InputMethodManager::class.java).showSoftInput(address, 0) }
     }
 
-    /** [address] loses focus while the bar is filled again, which isn't the end of typing. */
     private fun stopTyping() {
-        if (!typing || address.parent == null) return
-        endTyping()
+        if (typing) endTyping()
     }
 
     private fun endTyping() {
@@ -401,7 +408,7 @@ class MainActivity : Activity(), FullPageActivity {
         val view = when {
             typing && text.isNotBlank() && text != tab.url -> screens.suggestions(text, if (tab.private) emptyList() else store.suggest(text, 5), searches,
                 tabs.shown.filter { !it.isStart && it !== tab }.find { t -> "${t.title} ${t.url}".contains(text.trim(), true) })
-            typing && tab.isStart || tab.isStart -> if (tab.private) screens.startPrivate() else screens.start()
+            tab.isStart -> if (tab.private) screens.startPrivate() else screens.start()
             failure != null -> screens.failed(tab, failure)
             else -> tab.page?.view ?: return
         }
@@ -453,9 +460,9 @@ class MainActivity : Activity(), FullPageActivity {
 
     // Screens on top
 
-    fun openScreen(build: () -> View) {
+    fun openScreen(build: Screens.() -> View) {
         sheet = false
-        overlays += build
+        overlays += { screens.build() }
         refreshOverlay()
     }
 
@@ -465,9 +472,6 @@ class MainActivity : Activity(), FullPageActivity {
         sheet = true
         refreshOverlay()
     }
-
-    /** Lets [screens] open further screens by name. */
-    fun openScreen(build: Screens.() -> View, unused: Unit = Unit) = openScreen { screens.build() }
 
     fun refreshOverlay() {
         val build = overlays.lastOrNull() ?: return closeAll()
@@ -614,6 +618,8 @@ class MainActivity : Activity(), FullPageActivity {
 
     private fun wake(tab: Tab) {
         val engine = engineOf(tab)
+        // A private tab whose cookies are gone starts over with new ones. It must never get the ordinary ones.
+        if (engine == Engine.Fast && tab.private && privateContext == null) return load(tab, tab.url)
         val page = makePage(tab, engine) ?: return
         tab.page = page
         val state = tab.state
