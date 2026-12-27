@@ -1,4 +1,4 @@
-package com.bloodui.browser.blood
+package com.bloodkite.browser.blood
 
 import org.junit.After
 import org.junit.Assert.assertEquals

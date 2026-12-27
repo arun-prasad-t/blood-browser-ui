@@ -5,7 +5,7 @@ use crate::{
     app::{file_name, App, Do, Sheet},
     theme::{bold, icon, Palette},
 };
-use browser_core::{now, site_of, DownloadState, EngineKind, SearchEngine, Theme};
+use bloodkite_core::{now, site_of, DownloadState, EngineKind, SearchEngine, Theme};
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo, Role};
 use std::path::Path;
 

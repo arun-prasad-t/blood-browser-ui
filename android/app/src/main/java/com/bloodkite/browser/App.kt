@@ -1,9 +1,9 @@
-package com.bloodui.browser
+package com.bloodkite.browser
 
 import android.app.Application
-import com.bloodui.browser.blood.Blood
-import com.bloodui.browser.core.Blocklist
-import com.bloodui.browser.core.Store
+import com.bloodkite.browser.blood.Blood
+import com.bloodkite.browser.core.Blocklist
+import com.bloodkite.browser.core.Store
 import java.io.File
 
 class App : Application() {

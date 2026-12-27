@@ -161,7 +161,7 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
 pub fn find(view: &WebView, text: &str, backwards: bool, restart: bool) {
     let text = serde_json::to_string(text).expect("text");
     let _ = view.evaluate_script(&format!(
-        "dispatchEvent(new CustomEvent('light-browser-find', {{ detail: [{text}, {backwards}, {restart}] }}))"
+        "dispatchEvent(new CustomEvent('bloodkite-find', {{ detail: [{text}, {backwards}, {restart}] }}))"
     ));
 }
 

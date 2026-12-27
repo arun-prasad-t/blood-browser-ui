@@ -1,4 +1,4 @@
-package com.bloodui.browser.blood
+package com.bloodkite.browser.blood
 
 import android.content.Context
 import android.os.Build

@@ -1,4 +1,4 @@
-package com.bloodui.browser.core
+package com.bloodkite.browser.core
 
 import java.net.IDN
 import java.net.URI

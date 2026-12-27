@@ -2,7 +2,7 @@
 
 use crate::full::TabId;
 use blood_engine::{DialogKind, PageId};
-use browser_core::{site_of, EngineKind, SavedTab};
+use bloodkite_core::{site_of, EngineKind, SavedTab};
 use eframe::egui::{CursorIcon, TextureHandle};
 use std::time::Instant;
 use wry::WebView;

@@ -5,7 +5,7 @@ use crate::{
     app::{App, Do},
     tab::Notice,
 };
-use browser_core::EngineKind;
+use bloodkite_core::EngineKind;
 use eframe::egui;
 use std::{
     io::{Read, Write},

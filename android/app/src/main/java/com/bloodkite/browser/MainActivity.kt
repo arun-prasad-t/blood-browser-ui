@@ -1,4 +1,4 @@
-package com.bloodui.browser
+package com.bloodkite.browser
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -48,25 +48,25 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.ProfileStore
-import com.bloodui.browser.Tab.Notice
-import com.bloodui.browser.core.Address
-import com.bloodui.browser.core.Download
-import com.bloodui.browser.core.Engine
-import com.bloodui.browser.core.Theme
-import com.bloodui.browser.page.Failure
-import com.bloodui.browser.page.FastPage
-import com.bloodui.browser.page.FullPage
-import com.bloodui.browser.page.FullPageActivity
-import com.bloodui.browser.page.Held
-import com.bloodui.browser.page.Page
-import com.bloodui.browser.page.PageHost
-import com.bloodui.browser.page.SwitchReason
-import com.bloodui.browser.ui.Kit
-import com.bloodui.browser.ui.OnText
-import com.bloodui.browser.ui.Palette
-import com.bloodui.browser.ui.Screens
-import com.bloodui.browser.ui.margins
-import com.bloodui.browser.ui.weight
+import com.bloodkite.browser.Tab.Notice
+import com.bloodkite.browser.core.Address
+import com.bloodkite.browser.core.Download
+import com.bloodkite.browser.core.Engine
+import com.bloodkite.browser.core.Theme
+import com.bloodkite.browser.page.Failure
+import com.bloodkite.browser.page.FastPage
+import com.bloodkite.browser.page.FullPage
+import com.bloodkite.browser.page.FullPageActivity
+import com.bloodkite.browser.page.Held
+import com.bloodkite.browser.page.Page
+import com.bloodkite.browser.page.PageHost
+import com.bloodkite.browser.page.SwitchReason
+import com.bloodkite.browser.ui.Kit
+import com.bloodkite.browser.ui.OnText
+import com.bloodkite.browser.ui.Palette
+import com.bloodkite.browser.ui.Screens
+import com.bloodkite.browser.ui.margins
+import com.bloodkite.browser.ui.weight
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
@@ -124,7 +124,7 @@ class MainActivity : Activity(), FullPageActivity {
         applyTheme()
         forgetOldPrivateProfiles()
         blood.onExit = ::bloodStopped
-        blood.onBrowserEvent = com.bloodui.browser.blood.Blood.Listener(::browserEvent)
+        blood.onBrowserEvent = com.bloodkite.browser.blood.Blood.Listener(::browserEvent)
         tabs.restore()
         build()
         show()

@@ -8,7 +8,7 @@ use crate::{
     theme::{self, bold, icon},
 };
 use blood_engine::DialogKind;
-use browser_core::{site_of, EngineKind};
+use bloodkite_core::{site_of, EngineKind};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, Event, EventFilter, FontId, Frame, Key, Layout, Margin, Panel, PointerButton, Rect, RichText,
     Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, Role,

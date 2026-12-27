@@ -1,4 +1,4 @@
-package com.bloodui.browser.ui
+package com.bloodkite.browser.ui
 
 import android.content.Context
 import android.content.res.ColorStateList

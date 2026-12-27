@@ -9,7 +9,7 @@ use crate::{
     theme::{self, Palette},
 };
 use blood_engine::{Event, Need, PageId};
-use browser_core::{now, resolve, site_of, Download, DownloadState, EngineKind, SavedTab, Store, Suggestion, SwitchReason, Theme};
+use bloodkite_core::{now, resolve, site_of, Download, DownloadState, EngineKind, SavedTab, Store, Suggestion, SwitchReason, Theme};
 use eframe::egui::{self, ColorImage, Rect, TextureOptions, ViewportCommand};
 use std::{
     path::PathBuf,

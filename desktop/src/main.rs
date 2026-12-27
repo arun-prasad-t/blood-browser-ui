@@ -13,7 +13,7 @@ mod theme;
 mod ui;
 
 use app::App;
-use browser_core::Store;
+use bloodkite_core::Store;
 use smoke::Smoke;
 use eframe::egui::{self, vec2, ViewportBuilder};
 use std::{
@@ -67,7 +67,7 @@ fn home() -> PathBuf {
 /// The folder for everything the browser keeps. It has the name of the first test builds, so that
 /// their tabs and bookmarks are still found.
 fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LIGHT_BROWSER_DATA") {
+    if let Some(dir) = std::env::var_os("BLOODKITE_DATA") {
         return dir.into();
     }
     let base = if cfg!(windows) {

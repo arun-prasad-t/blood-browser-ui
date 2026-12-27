@@ -1,12 +1,12 @@
-package com.bloodui.browser
+package com.bloodkite.browser
 
 import android.os.Bundle
 import android.os.SystemClock
-import com.bloodui.browser.core.Engine
-import com.bloodui.browser.core.SavedTab
-import com.bloodui.browser.core.Store
-import com.bloodui.browser.page.Failure
-import com.bloodui.browser.page.Page
+import com.bloodkite.browser.core.Engine
+import com.bloodkite.browser.core.SavedTab
+import com.bloodkite.browser.core.Store
+import com.bloodkite.browser.page.Failure
+import com.bloodkite.browser.page.Page
 
 class Tab(val private: Boolean, var url: String = "", var title: String = "") {
     /** Null while the tab sleeps or shows the start page. */

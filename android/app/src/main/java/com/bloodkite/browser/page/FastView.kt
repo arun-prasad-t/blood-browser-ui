@@ -1,4 +1,4 @@
-package com.bloodui.browser.page
+package com.bloodkite.browser.page
 
 import android.annotation.SuppressLint
 import android.content.Context

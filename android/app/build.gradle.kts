@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "com.bloodui.browser"
+    namespace = "com.bloodkite.browser"
     compileSdk = 36
 
     defaultConfig {
