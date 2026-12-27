@@ -1,0 +1,371 @@
+//! Everything kept between runs, as JSON files in one folder.
+
+use crate::{site_of, EngineKind, SearchEngine};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const HISTORY_LIMIT: usize = 5000;
+const DOWNLOAD_LIMIT: usize = 200;
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub search: SearchEngine,
+    pub theme: Theme,
+    /// Engine for sites without a choice of their own.
+    pub default_engine: EngineKind,
+    pub block_ads: bool,
+    /// Background tabs sleep after this many minutes; 0 turns it off.
+    pub sleep_after_minutes: u32,
+    pub restore_tabs: bool,
+    pub keep_history: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            search: SearchEngine::default(),
+            theme: Theme::default(),
+            default_engine: EngineKind::Full,
+            block_ads: true,
+            sleep_after_minutes: 10,
+            restore_tabs: true,
+            keep_history: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Visit {
+    pub url: String,
+    pub title: String,
+    /// Last visit, in seconds since 1970.
+    pub at: u64,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadState {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Download {
+    pub id: String,
+    pub url: String,
+    pub path: PathBuf,
+    pub received: u64,
+    pub total: u64,
+    pub state: DownloadState,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub url: String,
+    pub title: String,
+    pub engine: EngineKind,
+    #[serde(default)]
+    pub scroll: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub url: String,
+    pub title: String,
+    pub bookmarked: bool,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    pub settings: Settings,
+    pub bookmarks: Vec<Bookmark>,
+    pub downloads: Vec<Download>,
+    /// Oldest first.
+    history: Vec<Visit>,
+    sites: BTreeMap<String, EngineKind>,
+    history_dirty: bool,
+}
+
+impl Store {
+    pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        let mut downloads: Vec<Download> = load(&dir, "downloads");
+        for d in downloads.iter_mut().filter(|d| d.state == DownloadState::Running) {
+            d.state = DownloadState::Failed;
+        }
+        Ok(Self {
+            settings: load(&dir, "settings"),
+            bookmarks: load(&dir, "bookmarks"),
+            history: load(&dir, "history"),
+            sites: load(&dir, "sites"),
+            downloads,
+            history_dirty: false,
+            dir,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    // Engine choice
+
+    pub fn engine_for(&self, url: &str) -> EngineKind {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return EngineKind::Full;
+        }
+        site_of(url).and_then(|s| self.sites.get(&s).copied()).unwrap_or(self.settings.default_engine)
+    }
+
+    pub fn site_choice(&self, url: &str) -> Option<EngineKind> {
+        self.sites.get(&site_of(url)?).copied()
+    }
+
+    pub fn remember_engine(&mut self, url: &str, engine: EngineKind) -> io::Result<()> {
+        let Some(site) = site_of(url) else { return Ok(()) };
+        self.sites.insert(site, engine);
+        save(&self.dir, "sites", &self.sites)
+    }
+
+    pub fn forget_engine(&mut self, site: &str) -> io::Result<()> {
+        self.sites.remove(site);
+        save(&self.dir, "sites", &self.sites)
+    }
+
+    pub fn sites(&self) -> &BTreeMap<String, EngineKind> {
+        &self.sites
+    }
+
+    // History
+
+    pub fn visit(&mut self, url: &str, title: &str) {
+        if !self.settings.keep_history || !url.starts_with("http") {
+            return;
+        }
+        let mut visit = Visit { url: url.into(), title: title.into(), at: now(), count: 1 };
+        if let Some(i) = self.history.iter().position(|v| v.url == url) {
+            let old = self.history.remove(i);
+            visit.count = old.count.saturating_add(1);
+            if visit.title.is_empty() {
+                visit.title = old.title;
+            }
+        }
+        self.history.push(visit);
+        let extra = self.history.len().saturating_sub(HISTORY_LIMIT);
+        self.history.drain(..extra);
+        self.history_dirty = true;
+    }
+
+    pub fn set_title(&mut self, url: &str, title: &str) {
+        if let Some(v) = self.history.iter_mut().rev().find(|v| v.url == url) {
+            if v.title != title {
+                v.title = title.into();
+                self.history_dirty = true;
+            }
+        }
+    }
+
+    /// Newest first.
+    pub fn history(&self) -> impl Iterator<Item = &Visit> {
+        self.history.iter().rev()
+    }
+
+    pub fn remove_visit(&mut self, url: &str) {
+        self.history.retain(|v| v.url != url);
+        self.history_dirty = true;
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_dirty = true;
+    }
+
+    /// Writes history if it changed. Call now and then, and before exit.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if self.history_dirty {
+            save(&self.dir, "history", &self.history)?;
+            self.history_dirty = false;
+        }
+        Ok(())
+    }
+
+    pub fn suggest(&self, text: &str, limit: usize) -> Vec<Suggestion> {
+        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let matches = |url: &str, title: &str| {
+            let hay = format!("{url} {title}").to_lowercase();
+            words.iter().all(|w| hay.contains(w))
+        };
+        let host_match = |url: &str| site_of(url).is_some_and(|s| s.starts_with(&words[0]));
+        let mut found: Vec<(u32, Suggestion)> = Vec::new();
+        for b in self.bookmarks.iter().filter(|b| matches(&b.url, &b.title)) {
+            let score = 50 + if host_match(&b.url) { 1000 } else { 0 };
+            found.push((score, Suggestion { url: b.url.clone(), title: b.title.clone(), bookmarked: true }));
+        }
+        for v in self.history().filter(|v| matches(&v.url, &v.title)) {
+            if found.iter().any(|(_, s)| s.url == v.url) {
+                continue;
+            }
+            let score = v.count.min(40) + if host_match(&v.url) { 1000 } else { 0 };
+            found.push((score, Suggestion { url: v.url.clone(), title: v.title.clone(), bookmarked: false }));
+        }
+        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        found.truncate(limit);
+        found.into_iter().map(|(_, s)| s).collect()
+    }
+
+    // Bookmarks, downloads, settings, tabs
+
+    pub fn is_bookmarked(&self, url: &str) -> bool {
+        self.bookmarks.iter().any(|b| b.url == url)
+    }
+
+    pub fn toggle_bookmark(&mut self, url: &str, title: &str) -> io::Result<bool> {
+        let had = self.is_bookmarked(url);
+        if had {
+            self.bookmarks.retain(|b| b.url != url);
+        } else {
+            self.bookmarks.push(Bookmark { url: url.into(), title: title.into() });
+        }
+        save(&self.dir, "bookmarks", &self.bookmarks)?;
+        Ok(!had)
+    }
+
+    /// Adds a download, or updates the one with the same id. Private downloads stay in memory.
+    pub fn put_download(&mut self, download: Download, persist: bool) -> io::Result<()> {
+        match self.downloads.iter_mut().find(|d| d.id == download.id) {
+            Some(d) => *d = download,
+            None => self.downloads.push(download),
+        }
+        let extra = self.downloads.len().saturating_sub(DOWNLOAD_LIMIT);
+        self.downloads.drain(..extra);
+        if persist { self.save_downloads() } else { Ok(()) }
+    }
+
+    pub fn save_downloads(&self) -> io::Result<()> {
+        save(&self.dir, "downloads", &self.downloads)
+    }
+
+    pub fn save_settings(&self) -> io::Result<()> {
+        save(&self.dir, "settings", &self.settings)
+    }
+
+    pub fn save_tabs(&self, tabs: &[SavedTab], active: usize) -> io::Result<()> {
+        save(&self.dir, "tabs", &(tabs, active))
+    }
+
+    pub fn load_tabs(&self) -> (Vec<SavedTab>, usize) {
+        load(&self.dir, "tabs")
+    }
+}
+
+fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
+    let path = dir.join(format!("{name}.json"));
+    let Ok(bytes) = fs::read(&path) else { return T::default() };
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        // Keep an unreadable file for rescue instead of overwriting it.
+        let _ = fs::rename(&path, dir.join(format!("{name}.broken.json")));
+        T::default()
+    })
+}
+
+/// Writes to a second file and renames it, so a crash never leaves half a file.
+fn save<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> io::Result<()> {
+    let path = dir.join(format!("{name}.json"));
+    let temp = dir.join(format!("{name}.json.new"));
+    fs::write(&temp, serde_json::to_vec(value)?)?;
+    fs::rename(temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("browser-core-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn everything_survives_a_restart() {
+        let dir = temp("restart");
+        let mut s = Store::open(&dir).unwrap();
+        s.visit("https://a.example/", "A");
+        s.visit("https://b.example/", "B");
+        s.visit("https://a.example/", "");
+        s.toggle_bookmark("https://b.example/", "B").unwrap();
+        s.remember_engine("https://www.a.example/x", EngineKind::Fast).unwrap();
+        s.flush().unwrap();
+
+        let s = Store::open(&dir).unwrap();
+        let history: Vec<_> = s.history().map(|v| (v.title.as_str(), v.count)).collect();
+        assert_eq!(history, [("A", 2), ("B", 1)]);
+        assert!(s.is_bookmarked("https://b.example/"));
+        assert_eq!(s.engine_for("https://a.example/other"), EngineKind::Fast);
+        assert_eq!(s.engine_for("https://c.example/"), EngineKind::Full);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_aside() {
+        let dir = temp("broken");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("bookmarks.json"), "{oops").unwrap();
+        assert!(Store::open(&dir).unwrap().bookmarks.is_empty());
+        assert!(dir.join("bookmarks.broken.json").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn suggestions_prefer_hosts_and_need_every_word() {
+        let dir = temp("suggest");
+        let mut s = Store::open(&dir).unwrap();
+        s.visit("https://news.example/rust", "Rust news");
+        s.visit("https://rust-lang.org/", "Rust");
+        let urls = |t: &str| s.suggest(t, 5).into_iter().map(|x| x.url).collect::<Vec<_>>();
+        assert_eq!(urls("rust"), ["https://rust-lang.org/", "https://news.example/rust"]);
+        assert_eq!(urls("rust news"), ["https://news.example/rust"]);
+        assert!(urls("zzz").is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_can_be_off() {
+        let dir = temp("off");
+        let mut s = Store::open(&dir).unwrap();
+        s.settings.keep_history = false;
+        s.visit("https://a.example/", "A");
+        assert_eq!(s.history().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
