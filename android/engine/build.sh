@@ -13,33 +13,39 @@ api=28
 bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
 work=${WORK:-$(mktemp -d)}
 
-if ! "$HOME/.blood/bin/blood" --version 2>/dev/null | grep -qF "blood $BLOOD_VERSION "; then
-    curl -fsSL --retry 3 -o "$work/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-    echo "$BLOOD_INSTALLER_SHA256  $work/install.sh" | sha256sum -c -
-    sh "$work/install.sh" --version "$BLOOD_VERSION"
-fi
-export PATH="$HOME/.blood/bin:$PATH"
-
-src=$work/blood-browser
-if [ ! -d "$src" ]; then
-    git init -q "$src"
-    git -C "$src" fetch -q --depth 1 https://github.com/context-dot-dev/blood-browser "$BLOOD_BROWSER_COMMIT"
-    git -C "$src" checkout -q FETCH_HEAD
-fi
-
-# Blood turns the source into LLVM's language for this target; the NDK's Clang turns that into a program.
-ir=$work/ir
-if [ ! -f "$ir/MANIFEST.txt" ]; then
-    mkdir -p "$ir"
-    (cd "$src" && blood pkg fetch && BLOOD_QUERY_V2_COLD=1 blood build app.main --emit-ir --target "aarch64-unknown-linux-android$api" -o "$ir")
-fi
 CC=$bin/aarch64-linux-android$api-clang
-CFLAGS=$(sed -n 's/^cflags: //p' "$ir/MANIFEST.txt")
 obj=$work/obj
 mkdir -p "$obj"
-export CC CFLAGS obj ir
-sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' "$ir/MANIFEST.txt" |
-    xargs -P "$(nproc)" -I {} sh -c 'exec "$CC" -c $CFLAGS "$ir/$1" -o "$obj/$1.o"' _ {}
+
+# Compiling the engine takes minutes and most of the memory, so a finished $WORK/obj is used again.
+if [ ! -f "$obj/done" ]; then
+    if ! "$HOME/.blood/bin/blood" --version 2>/dev/null | grep -qF "blood $BLOOD_VERSION "; then
+        curl -fsSL --retry 3 -o "$work/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+        echo "$BLOOD_INSTALLER_SHA256  $work/install.sh" | sha256sum -c -
+        sh "$work/install.sh" --version "$BLOOD_VERSION"
+    fi
+    export PATH="$HOME/.blood/bin:$PATH"
+
+    src=$work/blood-browser
+    if [ ! -d "$src" ]; then
+        git init -q "$src"
+        git -C "$src" fetch -q --depth 1 https://github.com/context-dot-dev/blood-browser "$BLOOD_BROWSER_COMMIT"
+        git -C "$src" checkout -q FETCH_HEAD
+    fi
+
+    # Blood turns the source into LLVM's language for this target; the NDK's Clang turns that into a program.
+    ir=$work/ir
+    if [ ! -f "$ir/MANIFEST.txt" ]; then
+        mkdir -p "$ir"
+        (cd "$src" && blood pkg fetch && BLOOD_QUERY_V2_COLD=1 blood build app.main --emit-ir --target "aarch64-unknown-linux-android$api" -o "$ir")
+    fi
+    CFLAGS=$(sed -n 's/^cflags: //p' "$ir/MANIFEST.txt")
+    export CC CFLAGS obj ir
+    sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' "$ir/MANIFEST.txt" |
+        xargs -P "$(nproc)" -I {} sh -c 'exec "$CC" -c $CFLAGS "$ir/$1" -o "$obj/$1.o"' _ {}
+    touch "$obj/done"
+fi
+
 "$CC" -O2 -c "$here/shim.c" -o "$obj/shim.o"
 
 mkdir -p "$out"/{arm64-v8a,armeabi-v7a,x86,x86_64}

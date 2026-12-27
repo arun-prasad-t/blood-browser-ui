@@ -12,14 +12,14 @@ concurrency:
 jobs:
   engine:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - id: cache
         uses: actions/cache@v5
         with:
-          path: engine-out
-          key: blood-android-${{ hashFiles('android/engine/build.sh', 'android/engine/shim.c', 'android/engine/version.env') }}
+          path: ${{ runner.temp }}/engine/obj
+          key: blood-android-objects-${{ hashFiles('android/engine/build.sh', 'android/engine/version.env') }}
       - name: Make room for the compiler, which needs about 22 GB
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -32,8 +32,9 @@ jobs:
           sudo swapon "${dir}blood-swap"
           free -h
       - name: Build
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME android/engine/build.sh engine-out
+        run: |
+          mkdir -p "$RUNNER_TEMP/engine"
+          WORK=$RUNNER_TEMP/engine ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME android/engine/build.sh engine-out
       - uses: actions/upload-artifact@v6
         with:
           name: engine
