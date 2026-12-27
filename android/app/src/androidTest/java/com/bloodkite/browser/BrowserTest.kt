@@ -1,7 +1,13 @@
 package com.bloodkite.browser
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -16,6 +22,7 @@ import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
+import androidx.webkit.WebViewFeature
 import com.bloodkite.browser.core.Blocklist
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.page.FastView
@@ -64,6 +71,10 @@ class BrowserTest {
         "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
         "/article" to "<title>Kites at dusk</title><nav><a href=/one>Home</a></nav><article><h1>Kites at dusk</h1>${(1..9).joinToString("") {
             "<p>Paragraph $it goes on for long enough to look like the real text of an article, with commas, clauses, and more words than a menu would ever hold in one single place on a page.</p>" }}<p><a href=/two>Go to two</a></p></article>",
+        "/film" to """<title>Film page</title><style>body{margin:0;height:100vh;background:#fff}video{width:100%}video:fullscreen{width:100%;height:100%}</style>
+            <video id=v src=/red.webm playsinline></video><script>
+            onclick=()=>{if(!document.fullscreenElement){v.play();v.requestFullscreen()}};
+            setInterval(()=>fetch('/state?'+[v.paused?'paused':'playing',document.fullscreenElement?'full':'page',v.currentTime.toFixed(1),innerWidth,innerHeight]),300)</script>""",
         "/cookie" to "<h1 id=h></h1><script>h.textContent=document.title='Cookie '+(document.cookie||'none');document.cookie='seen=yes;max-age=9999'</script>",
     )
 
@@ -92,6 +103,11 @@ class BrowserTest {
                             asked[path] = Uri.decode(target.substringAfter('?', ""))
                             requests += Uri.decode(target)
                             val body = pages[path]?.let { if ("ADS" in it) it.replace("ADS", "$otherAddress:${server.localPort}") else it }?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
+                            if (path == "/red.webm") {
+                                val film = InstrumentationRegistry.getInstrumentation().context.assets.open("red.webm").use { it.readBytes() }
+                                s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: video/webm\r\nContent-Length: ${film.size}\r\nConnection: close\r\n\r\n".toByteArray() + film)
+                                return@use
+                            }
                             if (path == "/notes.bin") {
                                 s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=notes.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".toByteArray())
                                 return@use
@@ -104,6 +120,8 @@ class BrowserTest {
         }
         device.wakeUp()
         device.executeShellCommand("wm dismiss-keyguard")
+        // Android explains the whole screen once, on top of it.
+        device.executeShellCommand("settings put secure immersive_mode_confirmations confirmed")
     }
 
     @After fun stop() {
@@ -479,5 +497,106 @@ class BrowserTest {
         } finally {
             app.store.settings = app.store.settings.copy(clearOnQuit = false)
         }
+    }
+
+    /** What the film page last said: playing or paused, full or page, and the seconds played. */
+    private fun film() = asked["/state"].orEmpty().split(',').let { Triple(it[0], it.getOrElse(1) { "" }, it.getOrNull(2)?.toFloatOrNull() ?: 0f) }
+
+    /** The film is all red, so it shows if the middle of the screen does. */
+    private fun red(): Boolean {
+        val screen = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot().copy(Bitmap.Config.ARGB_8888, false)
+        val c = screen.getPixel(screen.width / 2, screen.height / 2)
+        return Color.red(c) > 200 && Color.green(c) < 60 && Color.blue(c) < 60
+    }
+
+    private fun filmGoesOn(where: String, fullScreen: Boolean) {
+        val place = if (fullScreen) "full" else "page"
+        until("$where: the film is on the ${if (fullScreen) "whole screen" else "page"}") { film().second == place }
+        val from = film().third
+        until("$where: the film plays") { film().first == "playing" && film().third > from + 1 }
+        if (fullScreen) until("$where: the film shows") { red() }
+        android.util.Log.i("Browser", "$where: ${asked["/state"]}")
+    }
+
+    @Test fun n_videoPlaysOnTheWholeScreen() {
+        open("/film")
+        page("Film page")
+        Thread.sleep(1000)
+        try {
+            device.click(device.displayWidth / 2, device.displayHeight / 2)
+            filmGoesOn("Started", true)
+            picture("film-full")
+            // A wide film turns the screen by itself. Then the phone is turned the other way.
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) until("The screen turned") { device.displayWidth > device.displayHeight }
+            device.setOrientationLeft()
+            Thread.sleep(2000)
+            picture("film-turned")
+            filmGoesOn("Turned", true)
+            device.pressBack()
+            filmGoesOn("Left", false)
+            device.setOrientationNatural()
+            Thread.sleep(2000)
+            filmGoesOn("Turned back", false)
+            picture("film-page")
+        } finally {
+            device.setOrientationNatural()
+            device.unfreezeRotation()
+        }
+    }
+
+    private val notices get() = context.getSystemService(NotificationManager::class.java)
+
+    /** The media notification, or null. */
+    private fun notice() = notices.activeNotifications.firstOrNull { it.notification.channelId == MediaService.CHANNEL }?.notification
+
+    private fun press(button: String) {
+        until("The notification has a $button button") { notice()?.actions?.any { it.title == button } == true }
+        notice()!!.actions.first { it.title == button }.actionIntent.send()
+    }
+
+    @Test fun o_mediaNotificationControlsThePage() {
+        assumeTrue("This WebView is too old to tell what it plays", WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+        open("/film")
+        page("Film page")
+        Thread.sleep(1000)
+        device.click(device.displayWidth / 2, device.displayHeight / 2)
+        filmGoesOn("Started", true)
+        device.pressBack()
+        filmGoesOn("Left the whole screen", false)
+        assertEquals("Film page", notice()?.extras?.getString(Notification.EXTRA_TITLE))
+        press("Pause")
+        until("It paused") { film().first == "paused" }
+        press("Play")
+        filmGoesOn("Pressed play", false)
+
+        device.pressHome()
+        Thread.sleep(3000)
+        filmGoesOn("Out of sight", false)
+        device.openNotification()
+        Thread.sleep(2000)
+        picture("media-notification")
+        find(By.text("Film page"))
+        device.pressBack()
+
+        // The way Android's own controls and headphones do it.
+        @Suppress("DEPRECATION")
+        val session = notice()!!.extras.getParcelable<MediaSession.Token>(Notification.EXTRA_MEDIA_SESSION)!!
+        val controls = MediaController(context, session).transportControls
+        controls.pause()
+        until("It paused out of sight") { film().first == "paused" }
+        controls.play()
+        filmGoesOn("Played again out of sight", false)
+
+        open("/two")
+        page("Page two")
+        filmGoesOn("Behind another tab", false)
+        notice()!!.contentIntent.send()
+        page("Film page")
+        open("/one")
+        page("Page one")
+        press("Pause")
+        until("It paused behind another tab") { film().first == "paused" }
+        notice()!!.deleteIntent.send()
+        until("The notification is gone") { notice() == null }
     }
 }

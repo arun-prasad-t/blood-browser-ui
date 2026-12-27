@@ -20,6 +20,9 @@ interface Page {
     val canGoBack: Boolean
     val canGoForward: Boolean
 
+    /** Plays sound or video, so it must stay awake. */
+    val playing get() = false
+
     fun load(url: String)
     fun reload()
     fun stop()

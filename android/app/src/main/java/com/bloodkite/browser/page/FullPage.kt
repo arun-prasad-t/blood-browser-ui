@@ -10,6 +10,7 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
 import android.os.Message
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -26,6 +27,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -33,6 +35,7 @@ import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Blocklist
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.core.Settings
+import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 
@@ -43,6 +46,12 @@ interface FullPageActivity {
     fun askPermission(site: String, resources: List<String>, done: (Boolean) -> Unit)
     fun askLogin(site: String, done: (Pair<String, String>?) -> Unit)
     fun showFullScreen(view: View?, onHide: () -> Unit)
+
+    /** The video on the whole screen is wider than it is high, or not. */
+    fun onFullScreenShape(wide: Boolean)
+
+    /** What [page] plays or has paused, or null when that is over. */
+    fun onMedia(page: FullPage, media: Media?)
 
     /** A tab for a window the page opens, or null to refuse it. */
     fun newWindow(): WebView?
@@ -68,7 +77,12 @@ class FullPage(
     private val profile: String?,
 ) : Page {
     override val engine = Engine.Full
-    override val view = WebView(on.activity)
+    override val view = Window(on.activity)
+
+    /** What plays here, and the frame that plays it. */
+    private var media: Media? = null
+    private var player: JavaScriptReplyProxy? = null
+    override val playing get() = media?.playing == true
     private val phoneAgent: String
     private var desktop = false
     private var blockAds = settings().blockAds
@@ -76,6 +90,7 @@ class FullPage(
 
     /** The address this view is on its way to. */
     private var pending = ""
+    private var site: String? = null
 
     init {
         // Before anything else touches the view: a profile can't change once it is used.
@@ -122,7 +137,47 @@ class FullPage(
                 else -> false
             }
         }
+        // Like in Chrome, a page may play sound by itself once someone has touched it.
+        @SuppressLint("ClickableViewAccessibility") // Only watches.
+        view.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_UP && view.settings.mediaPlaybackRequiresUserGesture) view.settings.mediaPlaybackRequiresUserGesture = false
+            false
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(view, Media.CHANNEL, setOf("*")) { _, message, _, _, from ->
+                runCatching { JSONObject(message.data.orEmpty()) }.getOrNull()?.let { heard(it, from) }
+            }
+            WebViewCompat.addDocumentStartJavaScript(view, Media.SCRIPT, setOf("*"))
+        }
         applySettings()
+    }
+
+    private fun heard(said: JSONObject, from: JavaScriptReplyProxy) {
+        if (said.has("full")) return on.onFullScreenShape(said.optString("full") == "wide")
+        if (said.has("none")) {
+            if (from == player) silent()
+            return
+        }
+        val now = Media.of(said)
+        // One frame at a time. The one that plays last takes over.
+        if (player != null && from != player && !now.playing) return
+        player = from
+        media = if (view.settings.blockNetworkImage) now.copy(art = "") else now
+        on.onMedia(this, media)
+    }
+
+    private fun silent() {
+        player = null
+        if (media == null) return
+        media = null
+        on.onMedia(this, null)
+    }
+
+    /** Passes on what someone pressed in the notification: play, pause, next, previous, back, forward or seek:SECONDS. */
+    fun control(what: String) {
+        // Someone who starts it from the notification wants to hear it, though the page is out of sight.
+        if (what != "pause") view.wake()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) player?.postMessage(what)
     }
 
     private fun held(link: String?, image: String?): Boolean {
@@ -173,7 +228,9 @@ class FullPage(
     }
 
     override fun shown() = view.onResume()
-    override fun hidden() = view.onPause()
+    override fun hidden() {
+        if (!playing) view.onPause()
+    }
 
     override fun applySettings() {
         val s = settings()
@@ -188,8 +245,21 @@ class FullPage(
 
     override fun destroy() {
         (view.parent as? ViewGroup)?.removeView(view)
+        silent()
         view.stopLoading()
         view.destroy()
+    }
+
+    /** Tells the page that nobody sees it only when it plays nothing. Pages stop their videos when they hear that. */
+    inner class Window(context: Context) : WebView(context) {
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            if (visibility == View.VISIBLE || !playing) super.onWindowVisibilityChanged(visibility)
+        }
+
+        fun wake() {
+            onResume()
+            super.onWindowVisibilityChanged(View.VISIBLE)
+        }
     }
 
     private inner class Client : WebViewClient() {
@@ -206,6 +276,9 @@ class FullPage(
         }
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+            silent()
+            if (Address.site(url) != site) view.settings.mediaPlaybackRequiresUserGesture = true
+            site = Address.site(url)
             failed = false
             pending = url
             host.onAddress(url)
