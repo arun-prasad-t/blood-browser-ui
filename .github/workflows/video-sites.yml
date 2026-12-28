@@ -10,62 +10,24 @@ concurrency:
   group: video-sites-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  android:
+  control:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 25
     env: { ANDROID_SERIAL: "localhost:5555" }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
         with: { name: test-apks, path: apks, run-id: 52221824226, github-token: "${{ github.token }}" }
       - run: |
+          curl -fsSL -o chrome.zip https://storage.googleapis.com/chromium-browser-snapshots/Android_Arm64/1782726/chrome-android.zip
+          unzip -l chrome.zip | grep apk
+          unzip -q -j chrome.zip chrome-android/apks/SystemWebViewShell.apk -d shell || true
           sudo apt-get update -q >/dev/null; sudo apt-get install -yq adb >/dev/null
           bash android/start-android.sh 15
+          adb shell pm list packages | grep -iE "browser|webview"
+          adb install -r -g shell/SystemWebViewShell.apk || true
           adb install -r -g "$(find apks -name app-debug.apk)"
-      - run: node .github/video/android.mjs shots youtube-watch youtube-short ted w3schools tiktok hlsjs drm dailymotion
+      - run: node .github/video/control.mjs shots
       - if: always()
         uses: actions/upload-artifact@v6
-        with: { name: video-android, path: shots }
-  blood:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-      - run: |
-          sh desktop/package/blood.sh linux-x64 /tmp/blood
-          sudo apt-get install -yq fontconfig fonts-liberation >/dev/null
-          node .github/video/blood.mjs /tmp/blood/blood-browser shots
-      - if: always()
-        uses: actions/upload-artifact@v6
-        with: { name: video-blood, path: shots }
-  linux:
-    strategy:
-      fail-fast: false
-      matrix: { extra: ["", gstreamer1.0-plugins-bad] }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/download-artifact@v7
-        with: { name: bloodkite-linux, path: dist, run-id: 52221824069, github-token: "${{ github.token }}" }
-      - run: |
-          sudo apt-get update -q >/dev/null
-          sudo apt-get install -yq ./dist/bloodkite-linux-x64.deb ${{ matrix.extra }} xvfb openbox imagemagick xdotool libgl1-mesa-dri >/dev/null
-          gst-inspect-1.0 2>/dev/null | grep -cE "avdec_h264|vp9dec|opus" || true
-          mkdir -p shots
-          cat > one.sh <<'S'
-          openbox >/dev/null 2>&1 & sleep 1
-          H=$(mktemp -d); export XDG_DATA_HOME=$H/d XDG_CONFIG_HOME=$H/c XDG_CACHE_HOME=$H/k
-          timeout 45 bloodkite "$2" >"shots/$1.log" 2>&1 &
-          sleep 6; import -window root "shots/$1-1.png"; sleep 9; import -window root "shots/$1-2.png"
-          xdotool mousemove 680 430 click 1; sleep 8; import -window root "shots/$1-3.png"; sleep 5; import -window root "shots/$1-4.png"
-          S
-          while read name url; do echo "## $name"; xvfb-run -a -s "-screen 0 1360x860x24" sh one.sh $name "$url"; grep -vi libEGL shots/$name.log | tail -8; pkill -f bloodkite || true; done <<'S'
-          ted https://www.ted.com/talks/sir_ken_robinson_do_schools_kill_creativity
-          hlsjs https://hlsjs.video-dev.org/demo/
-          plyr https://plyr.io/
-          file https://test-videos.co.uk/bigbuckbunny/mp4-h264
-          direct https://www.w3schools.com/html/mov_bbb.mp4
-          S
-      - if: always()
-        uses: actions/upload-artifact@v6
-        with: { name: "video-linux${{ matrix.extra && '-bad' }}", path: shots }
+        with: { name: video-control, path: shots }
