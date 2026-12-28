@@ -1,8 +1,9 @@
 //! Keeps the extensions, which the code also calls add-ons, and answers what their scripts ask for.
 
 use crate::{
+    catalogue::{self, Entry},
     ours::Ours,
-    package::{self, best_icon, explain, file_in, missing, texts, Background, ContentScript, Manifest},
+    package::{self, best_icon, explain, file_in, missing, texts, Background, ContentScript, Manifest, Requests},
     pattern::{is_pattern, Patterns},
     rules::{self, Rule},
     scripts::{self, Script},
@@ -109,6 +110,9 @@ pub struct Platform {
     pub send: String,
     /// What comes before an add-on's name in addresses, such as `moz-extension://`.
     pub origin: String,
+    /// What the system's own engine lets add-ons do with requests.
+    #[serde(default)]
+    pub requests: Requests,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -130,6 +134,9 @@ struct Saved {
     /// The folder a developer loads it from.
     #[serde(default)]
     source: Option<PathBuf>,
+    /// It came from Mozilla's collection, where newer releases are looked for.
+    #[serde(default)]
+    collection: bool,
     /// Rules it added by itself, and which of its rule files it uses if not the usual ones.
     #[serde(default)]
     rules: Vec<Value>,
@@ -263,6 +270,8 @@ pub struct Offer {
     /// Whether it wants more than the release before it.
     pub wants_more: bool,
     pub source: Option<PathBuf>,
+    /// It comes from Mozilla's collection.
+    pub collection: bool,
     folder: String,
     id: String,
 }
@@ -280,6 +289,8 @@ pub struct Info {
     /// Made by us. It can't be removed, only turned off.
     pub ours: bool,
     pub source: Option<PathBuf>,
+    /// It came from Mozilla's collection.
+    pub collection: bool,
     pub can: Vec<String>,
     pub missing: Vec<String>,
     /// Has a button, and what it looks like for the current tab.
@@ -487,22 +498,32 @@ impl Host {
 
     /// Unpacks an add-on and says what it wants. Nothing runs before [`Host::accept`].
     pub fn offer(&mut self, bytes: &[u8]) -> Result<Offer, String> {
-        self.offer_from(None, |to| package::unpack(bytes, to))
+        self.offer_from(None, None, |to| package::unpack(bytes, to))
+    }
+
+    /// The same for a file from Mozilla's collection.
+    pub fn offer_entry(&mut self, entry: &Entry, bytes: &[u8]) -> Result<Offer, String> {
+        catalogue::check(&entry.hash, bytes)?;
+        self.offer_from(None, Some(&entry.id), |to| package::unpack(bytes, to))
     }
 
     /// The same for a folder that a developer works in.
     pub fn offer_folder(&mut self, folder: &Path) -> Result<Offer, String> {
-        self.offer_from(Some(folder.into()), |to| package::copy(folder, to))
+        self.offer_from(Some(folder.into()), None, |to| package::copy(folder, to))
     }
 
-    fn offer_from(&mut self, source: Option<PathBuf>, unpack: impl FnOnce(&Path) -> Result<(), String>) -> Result<Offer, String> {
+    fn offer_from(&mut self, source: Option<PathBuf>, from: Option<&str>, unpack: impl FnOnce(&Path) -> Result<(), String>) -> Result<Offer, String> {
         let folder = format!("files-{}", uuid());
         let root = self.dir.join(&folder);
         let manifest = unpack(&root).and_then(|()| Manifest::read(&root, &self.platform.language)).inspect_err(|_| {
             let _ = fs::remove_dir_all(&root);
         })?;
         // One without an id of its own is only ever the same as itself.
-        let id = manifest.id.clone().unwrap_or_else(|| format!("{}@local", manifest.name));
+        let id = manifest.id.clone().or(from.map(String::from)).unwrap_or_else(|| format!("{}@local", manifest.name));
+        if from.is_some_and(|f| f != id) {
+            let _ = fs::remove_dir_all(&root);
+            return Err("The file holds another extension than the one you chose.".into());
+        }
         let old = self.addons.iter().find(|a| a.saved.id == id);
         if old.is_some_and(|a| a.saved.ours) {
             let _ = fs::remove_dir_all(&root);
@@ -519,14 +540,51 @@ impl Host {
             release: manifest.release.clone(),
             description: manifest.description.clone(),
             can,
-            missing: missing(&manifest),
+            missing: missing(&manifest, self.platform.requests),
             icon: manifest.icon(64).and_then(|i| file_in(&root, &i)),
             updates: old.is_some(),
             wants_more,
             source,
+            collection: from.is_some(),
             folder,
             id,
         })
+    }
+
+    // Mozilla's collection. The app loads the addresses that come from here.
+
+    /// Where to look for `text`, or for the most used ones if it is empty.
+    pub fn search_url(&self, text: &str) -> String {
+        catalogue::search(text, &self.platform.os)
+    }
+
+    /// Where to learn about a single one.
+    pub fn entry_url(&self, id: &str) -> String {
+        catalogue::by_id([id])
+    }
+
+    pub fn entries(&self, answer: &[u8]) -> Result<Vec<Entry>, String> {
+        catalogue::read(answer, self.platform.requests)
+    }
+
+    /// Where to look for newer releases, at most once a day and only if something came from there.
+    pub fn updates_url(&mut self) -> Option<String> {
+        let ids: Vec<_> = self.addons.iter().filter(|a| a.saved.collection && a.saved.enabled).map(|a| a.saved.id.as_str()).collect();
+        let mark = self.dir.join("looked-for-updates");
+        let last = fs::metadata(&mark).and_then(|m| m.modified()).ok();
+        // A clock that was set back must not stop this for good.
+        if ids.is_empty() || last.is_some_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(24 * 60 * 60))) {
+            return None;
+        }
+        fs::write(mark, "").ok()?;
+        Some(catalogue::by_id(ids))
+    }
+
+    /// The ones in the answer that are another release than what is here.
+    pub fn updates(&self, answer: &[u8]) -> Vec<Entry> {
+        let mut found = self.entries(answer).unwrap_or_default();
+        found.retain(|e| self.addons.iter().any(|a| a.saved.collection && a.saved.id == e.id && a.manifest.release != e.release));
+        found
     }
 
     pub fn refuse(&mut self, offer: &Offer) {
@@ -545,6 +603,7 @@ impl Host {
             },
         };
         saved.source = offer.source;
+        saved.collection = offer.collection;
         saved.folder = offer.folder;
         let enabled = saved.enabled;
         let mut addon = self.load(saved)?;
@@ -654,8 +713,9 @@ impl Host {
             private: a.saved.private,
             ours: a.saved.ours,
             source: a.saved.source.clone(),
+            collection: a.saved.collection,
             can: explain(m.permissions.iter().chain(&m.hosts).chain(&script_hosts(m)).chain(&a.saved.granted)),
-            missing: missing(m),
+            missing: missing(m, self.platform.requests),
             button: m.action.is_some(),
             button_enabled: !here.is_some_and(|b| b.disabled) && !a.button.disabled,
             title: title.or_else(|| m.action.as_ref()?["default_title"].as_str().map(String::from)).unwrap_or_else(|| m.name.clone()),

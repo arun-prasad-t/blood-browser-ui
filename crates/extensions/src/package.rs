@@ -1,7 +1,7 @@
 //! Reading an add-on: the archive, its manifest and its translations.
 
 use crate::pattern::{glob_to_regex, is_pattern, to_regex};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     fs,
@@ -355,6 +355,8 @@ pub fn explain<'a>(permissions: impl IntoIterator<Item = &'a String>) -> Vec<Str
             "history" => "Read and change your history",
             "tabs" => "See the address and title of your tabs",
             "webNavigation" => "See which pages you open",
+            "webRequest" => "See what pages load",
+            "webRequestBlocking" => "Block and change what pages load",
             "declarativeNetRequest" | "declarativeNetRequestWithHostAccess" => "Block what pages load",
             "downloads" => "Download files",
             "notifications" => "Show notices",
@@ -375,12 +377,38 @@ pub fn explain<'a>(permissions: impl IntoIterator<Item = &'a String>) -> Vec<Str
     out
 }
 
+/// How far extensions can look into what pages load in the system's own engine. In the Blood engine
+/// they can do all of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Requests {
+    #[default]
+    All,
+    /// They can stop and redirect requests, but not change what is sent along.
+    NoHeaders,
+    None,
+}
+
 /// What this browser can't do for the add-on. Empty if nothing is known to be missing.
-pub fn missing(manifest: &Manifest) -> Vec<String> {
-    let has = |p: &str| manifest.permissions.iter().any(|q| q == p);
+pub fn missing(manifest: &Manifest, can: Requests) -> Vec<String> {
+    let mut out = missing_in(&manifest.permissions, can);
+    if manifest.raw.get("devtools_page").is_some() && !manifest.permissions.iter().any(|p| p == "devtools") {
+        out.push("add developer tools".into());
+    }
+    if manifest.raw.get("sidebar_action").is_some() {
+        out.push("show a sidebar".into());
+    }
+    out
+}
+
+/// The same, from the permissions alone.
+pub fn missing_in(permissions: &[String], can: Requests) -> Vec<String> {
+    let has = |p: &str| permissions.iter().any(|q| q == p);
     let mut out = Vec::new();
-    if has("webRequestBlocking") || has("webRequest") {
-        out.push("look at what pages load one by one".to_string());
+    match can {
+        Requests::None if has("webRequest") || has("webRequestBlocking") => out.push("see or block what pages load in full mode".to_string()),
+        Requests::NoHeaders if has("webRequestBlocking") => out.push("change what pages send along with requests in full mode".to_string()),
+        _ => {}
     }
     for (name, text) in [
         ("cookies", "manage cookies"),
@@ -392,12 +420,9 @@ pub fn missing(manifest: &Manifest) -> Vec<String> {
         ("sessions", "restore closed tabs"),
         ("management", "manage other add-ons"),
     ] {
-        if has(name) || (name == "devtools" && manifest.raw.get("devtools_page").is_some()) {
+        if has(name) {
             out.push(text.into());
         }
-    }
-    if manifest.raw.get("sidebar_action").is_some() {
-        out.push("show a sidebar".into());
     }
     out
 }
