@@ -38,8 +38,8 @@ class Blood(private val context: Context) {
     /** Popups and downloads, which belong to the browser and not to one page's session. */
     var onBrowserEvent: Listener = Listener { _, _ -> }
 
-    /** The whole engine is gone. Every fast page has to be opened again. */
-    var onExit: () -> Unit = {}
+    /** The whole engine is gone, because the app asked for it or by itself. Every fast page has to be opened again. */
+    var onExit: (asked: Boolean) -> Unit = {}
 
     /**
      * The engine is built for 64-bit Arm only. Other phones do without, and so do x86 emulators and Chromebooks that
@@ -127,18 +127,18 @@ class Blood(private val context: Context) {
             }
         }.onFailure { Log.w(TAG, "The engine's output ended", it) }
         val code = runCatching { from.process.destroy(); from.process.waitFor() }.getOrNull()
-        main.post { if (run === from) ended(code) }
+        main.post { if (run === from) ended(code, false) }
     }
 
-    private fun ended(code: Int?) {
-        Log.w(TAG, "The engine stopped with $code")
+    private fun ended(code: Int?, asked: Boolean) {
+        if (!asked) Log.w(TAG, "The engine stopped with $code")
         run?.proxy?.close()
         run = null
         sessions.clear()
         val waiting = answers.values.toList()
         answers.clear()
         waiting.forEach { it(null, "The engine stopped") }
-        onExit()
+        onExit(asked)
     }
 
     private fun receive(json: JSONObject) {
@@ -222,8 +222,10 @@ class Blood(private val context: Context) {
         old.forEach { it.deleteRecursively() }
     }
 
+    /** Pages opened from now on get a new engine, even while the old one is still ending. */
     fun stop() {
-        run?.process?.destroy()
+        run?.process?.destroy() ?: return
+        ended(null, true)
     }
 
     private companion object {

@@ -1013,7 +1013,8 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App, Coll
     }
 
     /** The engine's front process ended, for example because Android needed its memory. */
-    private fun bloodStopped() {
+    private fun bloodStopped(asked: Boolean) {
+        if (isDestroyed) return
         privateContext = null
         val lost = tabs.all.filter { it.page?.engine == Engine.Fast }
         lost.forEach(tabs::sleep)
@@ -1021,11 +1022,11 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App, Coll
             val tab = tabs.selected
             // Try the engine once more. If it stops again at once, the page is likely the cause.
             val now = System.currentTimeMillis()
-            if (now - lastBloodStop < 20_000) moveToFull(tab, SwitchReason.Crash) else {
+            if (!asked && now - lastBloodStop < 20_000) moveToFull(tab, SwitchReason.Crash) else {
                 wake(tab)
                 show()
             }
-            lastBloodStop = now
+            if (!asked) lastBloodStop = now
         }
     }
 
