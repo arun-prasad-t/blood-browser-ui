@@ -73,6 +73,6 @@ On Windows, `cargo run --release -p desktop` is enough. For Android, see [androi
 
 To help, read [CONTRIBUTING.md](CONTRIBUTING.md). To make an extension, read [Making extensions](docs/extensions.md).
 
-## Made with
+## Licence
 
-[Blood Browser](https://github.com/context-dot-dev/blood-browser) by Context.dev, [Readability](https://github.com/mozilla/readability) by Mozilla (Apache 2.0) and the typeface Atkinson Hyperlegible Next (SIL Open Font License).
+Bloodkite is under the [MIT licence](LICENSE). It is made with parts that keep their own: [Blood Browser](https://github.com/context-dot-dev/blood-browser) by Context.dev (MIT), [Readability](https://github.com/mozilla/readability) by Mozilla (Apache 2.0) and the typeface Atkinson Hyperlegible Next (SIL Open Font License).
