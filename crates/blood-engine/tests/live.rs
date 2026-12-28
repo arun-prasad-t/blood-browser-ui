@@ -1,7 +1,7 @@
 //! Drives the real program. Set `BLOOD_BROWSER_BIN` to its path; without it these tests do nothing.
 #![cfg(unix)]
 
-use blood_engine::{Engine, Event, Modifiers, MouseButton, Need, Options};
+use blood_engine::{Engine, Event, Modifiers, MouseButton, Need, Options, Setup};
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -54,7 +54,7 @@ impl Live {
         let dir = std::env::temp_dir().join(format!("blood-engine-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("downloads")).unwrap();
-        let options = Options { program, profile: dir.join("profile"), downloads: dir.join("downloads"), blocked: vec!["*://*/blocked*".into()] };
+        let options = Options { program, profile: dir.join("profile"), downloads: dir.join("downloads") };
         let (engine, events) = Engine::start(options, || {}).unwrap();
         Some(Self { engine, events, dir })
     }
@@ -86,7 +86,7 @@ impl Live {
 fn a_page_works_from_start_to_finish() {
     let Some(live) = Live::start("page") else { return };
     let base = serve();
-    let page = live.engine.open(&base, false, 400, 300, 2.0);
+    let page = live.engine.open(setup(&base, false, 2.0));
     live.title("First");
     let pixel = |x: usize, y: usize, color: [u8; 3]| {
         live.wait("picture", |e| match e {
@@ -159,11 +159,11 @@ fn a_page_works_from_start_to_finish() {
 fn passwords_media_and_failures_are_reported() {
     let Some(live) = Live::start("needs") else { return };
     let base = serve();
-    let login = live.engine.open(&format!("{base}/login"), false, 400, 300, 1.0);
+    let login = live.engine.open(setup(&format!("{base}/login"), false, 1.0));
     live.wait("password", |e| (e == Event::Needs { page: login, need: Need::Password }).then_some(()));
-    let video = live.engine.open(&format!("{base}/video"), false, 400, 300, 1.0);
+    let video = live.engine.open(setup(&format!("{base}/video"), false, 1.0));
     live.wait("media", |e| (e == Event::Needs { page: video, need: Need::Media }).then_some(()));
-    let bad = live.engine.open("http://127.0.0.1:1/", false, 400, 300, 1.0);
+    let bad = live.engine.open(setup("http://127.0.0.1:1/", false, 1.0));
     live.wait("failure", |e| matches!(e, Event::LoadFailed { page, .. } if page == bad).then_some(()));
 }
 
@@ -171,15 +171,42 @@ fn passwords_media_and_failures_are_reported() {
 fn private_pages_share_nothing_with_normal_ones() {
     let Some(live) = Live::start("private") else { return };
     let base = serve();
-    let normal = live.engine.open(&format!("{base}/one"), false, 400, 300, 1.0);
+    let normal = live.engine.open(setup(&format!("{base}/one"), false, 1.0));
     live.title("/one new");
     live.engine.navigate(normal, &format!("{base}/two"));
     live.title("/two known");
-    let private = live.engine.open(&format!("{base}/three"), true, 400, 300, 1.0);
+    let private = live.engine.open(setup(&format!("{base}/three"), true, 1.0));
     live.title("/three new");
     live.engine.navigate(private, &format!("{base}/four"));
     live.title("/four known");
     live.engine.close(private);
-    live.engine.open(&format!("{base}/five"), true, 400, 300, 1.0);
+    live.engine.open(setup(&format!("{base}/five"), true, 1.0));
     live.title("/five new");
+}
+
+fn setup(url: &str, private: bool, scale: f64) -> Setup {
+    Setup { url: url.into(), private, size: (400, 300, scale), blocked: vec!["*://*/blocked*".into()], ..Default::default() }
+}
+
+#[test]
+fn guest_scripts_have_a_world_and_an_answer() {
+    let Some(live) = Live::start("guests") else { return };
+    let source = "globalThis.done = (t) => { document.title = t + typeof tell + typeof secret; }; globalThis.secret = 1; tell('hi');";
+    let bindings = vec![("tell".into(), "guest".into())];
+    let scripts = vec![(Some("guest".into()), source.into()), (None, "globalThis.plain = typeof tell + typeof secret".into())];
+    let page = live.engine.open(Setup { bindings, scripts, ..setup(&format!("{}/one", serve()), false, 1.0) });
+    let context = live.wait("call", |e| match e {
+        Event::Said { page: p, binding, context, text } if p == page && binding == "tell" && text == "hi" => Some(context),
+        _ => None,
+    });
+    // It speaks before the page is read, whose own title would replace the ones below.
+    live.title("/one new");
+    live.engine.remote().run_in(page, context, "done('ran ')");
+    live.title("ran functionnumber");
+    live.engine.run(page, Some("guest"), "done('again ')");
+    live.title("again functionnumber");
+    live.engine.run(page, None, "document.title = plain + typeof done");
+    live.title("undefinedundefinedundefined");
+    live.engine.run(page, Some("new"), "document.title = 'new ' + typeof tell");
+    live.title("new undefined");
 }

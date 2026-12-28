@@ -9,8 +9,11 @@ Pages open in full mode unless you turn on fast mode for a tab or a site.
 
 | Folder | What |
 | --- | --- |
-| `crates/core` | Shared rules and storage: addresses, engine choice, history, bookmarks, settings, blocklist |
+| `crates/core` | Shared rules and storage: addresses, engine choice, history, bookmarks, settings |
 | `crates/blood-engine` | Starts the Blood program and drives it |
+| `crates/extensions` | Runs extensions: reads them, writes the scripts for pages, answers their calls |
+| `crates/android` | Lets the Android app, which is written in Kotlin, use `crates/extensions` |
+| `extensions` | The extensions that come with the browser |
 | `desktop` | The macOS, Linux and Windows app |
 | `android` | The Android app |
 
@@ -27,7 +30,8 @@ What to know about this version:
 
 - Windows has full mode only. Blood can't yet give each page its own process there.
 - Fast mode on macOS needs Apple silicon and macOS 15. On Linux it needs a processor from about 2013 or later (AVX2).
-- Ads and trackers are blocked in fast mode only.
+- Extensions run in both modes. Ours are an ad blocker, which starts switched on, and dark pages, no cookie notices, clean links and video speed, which start switched off. Anyone can make more: see [Making extensions](docs/extensions.md). The Android app runs them too.
+- Reader view (Ctrl+Alt+R) shows only the article of a page. It needs full mode, and uses Firefox's Readability.
 - Pages with a password field always open in full mode.
 - The two modes keep separate cookies, so changing the mode can sign you out of a site.
 - The builds aren't signed, so macOS and Windows warn before the first start.

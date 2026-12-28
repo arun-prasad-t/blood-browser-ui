@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/blood-engine", "desktop"]
+members = ["crates/core", "crates/blood-engine", "crates/extensions", "crates/android", "desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,6 +8,7 @@ edition = "2021"
 publish = false
 
 [workspace.dependencies]
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
@@ -18,3 +19,11 @@ lto = "thin"
 codegen-units = 4
 strip = true
 panic = "abort"
+
+# Small matters more on a phone. A crash in the library would take the app down, so it may unwind.
+[profile.android]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"

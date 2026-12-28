@@ -10,8 +10,9 @@ use wry::WebView;
 /// The live page. A tab without one is asleep and costs almost nothing.
 pub enum View {
     None,
-    Full { view: WebView, shown: bool, bounds: wry::Rect },
-    Fast { page: PageId, visible: bool, size: (u32, u32, f64) },
+    /// `scripts_age` tells whether the view has the add-ons' current scripts.
+    Full { view: WebView, shown: bool, bounds: wry::Rect, own: Option<String>, scripts_age: u64 },
+    Fast { page: PageId, visible: bool, size: (u32, u32, f64), scripts_age: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,7 +74,11 @@ pub struct Tab {
     /// Text typed into the page since it loaded. Sleeping would lose it.
     pub typed: bool,
     pub playing: bool,
+    /// Reader view covers the page.
+    pub reader: bool,
     pub blocked: u32,
+    /// The age of the blocking rules that the page has, and the site they were made for.
+    pub rules: Option<(u64, String)>,
     // Fast mode only.
     pub picture: Option<TextureHandle>,
     pub process: Option<u32>,
@@ -107,7 +112,9 @@ impl Tab {
             find: Find::default(),
             typed: false,
             playing: false,
+            reader: false,
             blocked: 0,
+            rules: None,
             picture: None,
             process: None,
             cursor: CursorIcon::Default,

@@ -1,9 +1,9 @@
 name: Desktop
 on:
   push:
-    paths: [Cargo.toml, Cargo.lock, crates/**, desktop/**, .github/workflows/desktop.yml]
+    paths: [Cargo.toml, Cargo.lock, crates/**, desktop/**, extensions/**, .github/workflows/desktop.yml]
   pull_request:
-    paths: [Cargo.toml, Cargo.lock, crates/**, desktop/**, .github/workflows/desktop.yml]
+    paths: [Cargo.toml, Cargo.lock, crates/**, desktop/**, extensions/**, .github/workflows/desktop.yml]
 permissions:
   contents: read
 concurrency:

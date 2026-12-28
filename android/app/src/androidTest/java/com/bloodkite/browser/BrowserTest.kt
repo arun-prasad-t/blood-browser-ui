@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.net.Uri
@@ -13,6 +14,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
@@ -23,9 +25,10 @@ import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
 import androidx.webkit.WebViewFeature
-import com.bloodkite.browser.core.Blocklist
+import com.bloodkite.browser.addons.Channel
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.page.FastView
+import com.bloodkite.browser.page.FullPage
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -36,11 +39,16 @@ import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.MethodSorters
+import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
 
 /** Uses the app the way a person does, on pages this test serves itself. */
@@ -61,13 +69,17 @@ class BrowserTest {
         "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
         "/two" to "<title>Page two</title><h1>Second page</h1>",
         "/nap" to "<title>Nap page</title><h1>Good morning</h1>",
+        "/kept" to "<title>Kept page</title><h1>Still here</h1>",
         "/ads" to "<title>Page with ads</title><h1>News</h1><script>addEventListener('load',()=>fetch('/loaded'))</script><script src='http://ADS/ad.js'></script>",
+        "/addon" to "<title>Extension page</title><h1>Plain page</h1><script>document.documentElement.dataset.sees=typeof window.browser+' '+typeof window.bloodkiteChannel</script>",
         "/files" to "<title>Files page</title><a href='/notes.bin' style='font-size:40px'>Get notes</a>",
         "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
             <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
             <button onclick="this.textContent='Pressed';fetch('/pressed?yes');setTimeout(()=>fetch('/height?'+this.offsetHeight),500)">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
         "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
         "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
+        "/article" to "<title>Kites at dusk</title><nav><a href=/one>Home</a></nav><article><h1>Kites at dusk</h1>${(1..9).joinToString("") {
+            "<p>Paragraph $it goes on for long enough to look like the real text of an article, with commas, clauses, and more words than a menu would ever hold in one single place on a page.</p>" }}<p><a href=/two>Go to two</a></p></article>",
         "/film" to """<title>Film page</title><style>body{margin:0;height:100vh;background:#fff}video{width:100%}video:fullscreen{width:100%;height:100%}</style>
             <video id=v src=/red.webm playsinline></video><script>
             onclick=()=>{if(!document.fullscreenElement){v.play();v.requestFullscreen()}};
@@ -137,8 +149,40 @@ class BrowserTest {
         return found
     }
 
-    /** Waits for a page by its title. What's on the page isn't always told to tests, though it can be seen. */
-    private fun page(title: String) = find(By.clazz("android.webkit.WebView").text(title))
+    /** The web view on top. Call it on the app's own thread. */
+    private fun top(): WebView? {
+        fun webViews(view: View): List<WebView> = when (view) {
+            is WebView -> listOf(view)
+            is ViewGroup -> (0 until view.childCount).flatMap { webViews(view.getChildAt(it)) }
+            else -> emptyList()
+        }
+        val screen = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).firstOrNull() ?: return null
+        return webViews(screen.window.decorView).lastOrNull { it.isShown && it.getGlobalVisibleRect(Rect()) }
+    }
+
+    /** Waits for a page by its title. The app is asked, because newer web views don't tell theirs to tests. */
+    private fun page(title: String) = page(title.toPattern(java.util.regex.Pattern.LITERAL))
+    private fun page(title: java.util.regex.Pattern) = until("The page $title is open") {
+        device.hasObject(By.clazz("android.webkit.WebView")) && onMain { title.matcher(top()?.title.orEmpty()).matches() }
+    }
+
+    /** Taps the switch in the ad blocker's pop-up once it shows the site. What it says isn't always told to tests either. */
+    private fun tapInPopup() {
+        var at = ""
+        until("The pop-up shows the site") {
+            val answer = CompletableFuture<String>()
+            onMain {
+                top()?.evaluateJavascript("(()=>{const b=document.getElementById('on');if(!b||!document.getElementById('site').textContent)return'';const r=b.getBoundingClientRect();return(r.x+r.width/2)+' '+(r.y+r.height/2)})()") { answer.complete(it) } ?: answer.complete("")
+            }
+            at = answer.get(10, TimeUnit.SECONDS).trim('"')
+            ' ' in at
+        }
+        picture("addon-popup")
+        Thread.sleep(500) // Its switch works a moment after it is drawn.
+        val (x, y) = at.split(' ').map { it.toFloat() * context.resources.displayMetrics.density }
+        val corner = IntArray(2).also { onMain { top()!!.getLocationOnScreen(it) } }
+        device.click((corner[0] + x).toInt(), (corner[1] + y).toInt())
+    }
 
     private fun menu(entry: String) {
         find(By.desc("Menu")).click()
@@ -253,7 +297,7 @@ class BrowserTest {
     }
 
     @Test fun f_privateTabsKeepNothing() {
-        assumeTrue("This WebView is too old for private tabs", com.bloodkite.browser.page.FullPage.privateTabsSupported())
+        assumeTrue("This WebView is too old for private tabs", FullPage.privateTabsSupported())
         open("/cookie")
         page("Cookie none")
         menu("Reload")
@@ -344,16 +388,32 @@ class BrowserTest {
         picture("fast-password")
     }
 
-    /** Nothing on the real list is on this phone, so the list is swapped for one that names it. */
+    private fun <T> onMain(run: () -> T): T {
+        var result: Result<T>? = null
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { result = runCatching(run) }
+        return result!!.getOrThrow()
+    }
+
+    /** Nothing on the real list is on this phone, so the ad blocker gets one more rule, the way its pop-up would add it. */
     private fun adsAreBlocked(engine: Engine) {
-        App::class.java.getDeclaredField("blocklist\$delegate").apply { isAccessible = true }.set(app, lazyOf(Blocklist(sequenceOf(otherAddress))))
+        val ads = onMain { app.addons.adBlocker()!! }
+        fun rules(change: String) {
+            var answer = ""
+            onMain { app.addons.hear(ads.uuid, "popup", null, """{"e":"test","m":"declarativeNetRequest.updateDynamicRules","a":[$change]}""") { answer = it } }
+            assertEquals("""{"v":null}""", answer)
+        }
+        rules("""{"addRules":[{"id":99,"action":{"type":"block"},"condition":{"urlFilter":"||$otherAddress:"}}]}""")
         app.store.rememberEngine(base, engine)
-        for (block in listOf(false, true)) {
-            app.store.settings = app.store.settings.copy(blockAds = block)
-            asked.clear()
-            open("/ads?$block")
-            until("The page loaded") { asked.containsKey("/loaded") }
-            assertEquals("The ad was asked for", !block, asked.containsKey("/ad.js"))
+        try {
+            for (block in listOf(false, true)) {
+                onMain { app.addons.enable(ads, block) }
+                asked.clear()
+                open("/ads?$block")
+                until("The page loaded") { asked.containsKey("/loaded") }
+                assertEquals("The ad was asked for", !block, asked.containsKey("/ad.js"))
+            }
+        } finally {
+            rules("""{"removeRuleIds":[99]}""")
         }
     }
 
@@ -378,6 +438,206 @@ class BrowserTest {
         find(By.text(java.util.regex.Pattern.compile("5(\\.00)? B · .*")))
         picture("downloads")
         find(By.desc("Back")).click()
+    }
+
+    private val tabsButton = By.desc(java.util.regex.Pattern.compile("\\d+ tabs? open"))
+
+    private fun readerOpens(name: String) {
+        find(By.desc("Reader view"), 30).click()
+        find(By.desc("Bigger text"), 30).click()
+        page("Kites at dusk")
+        picture(name)
+        assertEquals(110, app.store.settings.readerPercent)
+        find(By.desc("Smaller text")).click()
+    }
+
+    @Test fun n_readerShowsTheArticle() {
+        open("/article")
+        page("Kites at dusk")
+        readerOpens("reader")
+        // Not every test phone has a voice. Without one the app must say so and carry on.
+        find(By.desc("Read aloud")).click()
+        if (context.packageManager.queryIntentServices(Intent("android.intent.action.TTS_SERVICE"), 0).isNotEmpty()) find(By.desc("Pause"))
+        Thread.sleep(3000)
+        picture("reader-aloud")
+        // Turning the phone builds the screen again.
+        device.setOrientationLeft()
+        find(By.desc("Read aloud"))
+        picture("reader-turned")
+        device.setOrientationNatural()
+        find(By.desc("Read aloud"))
+        device.pressBack()
+        find(By.desc("Menu"))
+        open("/two")
+        page("Page two")
+        assertTrue("The reader is offered for a page without an article", !device.wait(Until.hasObject(By.desc("Reader view")), 2500))
+    }
+
+    @Test fun o_readerWorksInFastMode() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        app.store.rememberEngine(base, Engine.Fast)
+        open("/article")
+        readerOpens("reader-fast")
+        device.pressBack()
+    }
+
+    @Test fun p_closedTabsComeBack() {
+        open("/kept")
+        page("Kept page")
+        open("/two")
+        page("Page two")
+        find(tabsButton).click()
+        find(By.desc("Close Kept page")).click()
+        find(By.text("Undo"))
+        picture("undo")
+        find(By.text("Undo")).click()
+        find(By.desc("Close Kept page")).click()
+        assertTrue("The tab is still listed", device.wait(Until.gone(By.desc("Close Kept page")), 5000))
+        // The list can be longer than the screen after the other tests.
+        repeat(6) { if (!device.hasObject(By.text("Recently closed"))) device.swipe(device.displayWidth / 2, device.displayHeight * 6 / 10, device.displayWidth / 2, device.displayHeight / 5, 20) }
+        find(By.text("Recently closed")).click()
+        find(By.text("Kept page"))
+        picture("closed")
+        find(By.text("Kept page")).click()
+        page("Kept page")
+    }
+
+    @Test fun q_swipingTheBarChangesTabs() {
+        open("/one")
+        page("Page one")
+        open("/two")
+        page("Page two")
+        val bar = find(By.desc("Address bar")).visibleBounds
+        device.swipe(bar.left, bar.centerY(), bar.right, bar.centerY(), 15)
+        page("Page one")
+        device.swipe(bar.right, bar.centerY(), bar.left, bar.centerY(), 15)
+        page("Page two")
+    }
+
+    @Test fun r_httpsOnlyAsksBeforeOpeningAnInsecureSite() {
+        // emulator-test.sh teaches the web view this name. The server here waits for the rest of a line that never
+        // comes, as some real ones do, so this also tests that the app doesn't wait for long.
+        app.store.settings = app.store.settings.copy(httpsOnly = true)
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://insecure.test:${server.localPort}/one")).setClass(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            find(By.text(java.util.regex.Pattern.compile(".* didn’t open securely")), 25)
+            picture("https-only")
+            assertTrue("The page was asked for without https", "/one" !in requests)
+            find(By.text("Open it anyway")).click()
+            page("Page one")
+        } finally {
+            app.store.settings = app.store.settings.copy(httpsOnly = false)
+        }
+    }
+
+    @Test fun s_moreForThisPage() {
+        open("/two")
+        page("Page two")
+        menu("More for this page")
+        find(By.text("Print or save as PDF"))
+        picture("page-menu")
+        device.pressBack()
+    }
+
+    @Test fun sa_extensionsAreListedAndTheirPopupsWork() {
+        assumeTrue("This WebView is too old for pop-ups", Channel.works)
+        open("/one")
+        page("Page one")
+        menu("Extensions")
+        find(By.text("Ad blocker")).click()
+        val ads = { app.addons.blocks("https://doubleclick.net/ad.js", "127.0.0.1", false) }
+        assertTrue("Ads are blocked before", ads())
+        tapInPopup()
+        until("Ads are allowed here") { !ads() }
+        page("Page one")
+        menu("Extensions")
+        find(By.text("Ad blocker")).click()
+        tapInPopup()
+        until("Ads are blocked again") { ads() }
+        menu("Extensions")
+        find(By.text("All extensions")).click()
+        find(By.text("Made by us"))
+        picture("addons")
+        find(By.text("Dark pages")).click()
+        find(By.text("Use it in private tabs too"))
+        picture("addon")
+        device.pressBack()
+        device.pressBack()
+    }
+
+    /** One that a developer could have made: its script on the page asks its background page, and says on the page what it heard. */
+    private fun addonRuns(engine: Engine) {
+        val file = File(context.cacheDir, "test.zip")
+        ZipOutputStream(file.outputStream()).use { zip ->
+            mapOf(
+                "manifest.json" to """{"manifest_version":3,"name":"Test extension","version":"1.0","browser_specific_settings":{"gecko":{"id":"test@example.com"}},
+                    "background":{"scripts":["back.js"]},"content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["page.js"],"css":["page.css"]}]}""",
+                "back.js" to "browser.runtime.onMessage.addListener(async (text, sender) => text + ' ' + new URL(sender.tab.url).pathname);",
+                "page.css" to "h1{color:rgb(1,2,3)}",
+                "page.js" to """(async()=>{const said=await browser.runtime.sendMessage('heard');const h=document.querySelector('h1');
+                    h.textContent='Changed page';fetch('/result?'+[said,getComputedStyle(h).color,document.documentElement.dataset.sees].join('|'))})()""",
+            ).forEach { (name, text) -> zip.putNextEntry(ZipEntry(name)); zip.write(text.toByteArray()) }
+        }
+        val before = app.addons
+        onMain { before.decide(before.offer(file), true) }
+        app.store.rememberEngine(base, engine)
+        try {
+            asked.clear()
+            open("/addon")
+            until("The extension changed the page", 40) { asked.containsKey("/result") }
+            assertEquals("heard /addon|rgb(1, 2, 3)|undefined undefined", asked["/result"])
+            Thread.sleep(1000)
+            picture("addon-${engine.name.lowercase()}")
+        } finally {
+            onMain { before.list().find { it.id == "test@example.com" }?.let(before::remove) }
+        }
+    }
+
+    @Test fun sb_extensionsRunInFullMode() {
+        assumeTrue("This WebView is too old for scripts of extensions", Channel.worlds)
+        addonRuns(Engine.Full)
+    }
+
+    @Test fun sc_extensionsRunInFastMode() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        assumeTrue("This WebView is too old for background pages", Channel.works)
+        addonRuns(Engine.Fast)
+    }
+
+    /** Turned on all together, on a page with nothing for them to do but the dark colours. */
+    @Test fun sd_ourExtensionsRunTogether() {
+        assumeTrue("Nothing here can run scripts of extensions", app.blood.supported || Channel.worlds)
+        val ours = onMain { app.addons.list().filter { it.ours && !it.enabled } }
+        onMain { ours.forEach { app.addons.enable(it, true) } }
+        try {
+            for (engine in listOfNotNull(Engine.Full.takeIf { Channel.worlds }, Engine.Fast.takeIf { app.blood.supported })) {
+                app.store.rememberEngine(base, engine)
+                asked.clear()
+                open("/two?utm_source=test")
+                until("The page was asked for") { asked.containsKey("/two") }
+                until("The tracking code went away") { onMain { app.store.history().firstOrNull()?.url } == "$base/two" }
+                Thread.sleep(2000)
+                picture("ours-${engine.name.lowercase()}")
+            }
+        } finally {
+            onMain { ours.forEach { app.addons.enable(it, false) } }
+        }
+    }
+
+    @Test fun t_quitForgetsEverything() {
+        app.store.settings = app.store.settings.copy(clearOnQuit = true)
+        try {
+            open("/cookie")
+            page("Cookie seen=yes|Cookie none".toPattern())
+            menu("Quit")
+            until("The app closed") { !device.hasObject(By.desc("Menu")) }
+            assertTrue(app.store.history().isEmpty())
+            open("/cookie")
+            page("Cookie none")
+            find(By.desc("1 tab open"))
+        } finally {
+            app.store.settings = app.store.settings.copy(clearOnQuit = false)
+        }
     }
 
     /** What the film page last said: playing or paused, full or page, and the seconds played. */

@@ -2,6 +2,7 @@ package com.bloodkite.browser
 
 import android.os.Bundle
 import android.os.SystemClock
+import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.core.SavedTab
 import com.bloodkite.browser.core.Store
@@ -9,6 +10,9 @@ import com.bloodkite.browser.page.Failure
 import com.bloodkite.browser.page.Page
 
 class Tab(val private: Boolean, var url: String = "", var title: String = "") {
+    /** Extensions know it by this number, which is never used again. */
+    val id = ++last
+
     /** Null while the tab sleeps or shows the start page. */
     var page: Page? = null
 
@@ -22,6 +26,12 @@ class Tab(val private: Boolean, var url: String = "", var title: String = "") {
     var failure: Failed? = null
     var notice: Notice? = null
 
+    /** The page looks like an article, so the address bar offers the reader. */
+    var readable = false
+
+    /** The last address that HTTPS-only mode changed. */
+    var upgrade: Upgrade? = null
+
     /** The tab whose page opened this one. Going back past the first page returns there. */
     var opener: Tab? = null
     var used = SystemClock.elapsedRealtime()
@@ -32,7 +42,18 @@ class Tab(val private: Boolean, var url: String = "", var title: String = "") {
     val isStart get() = url.isEmpty()
     val asleep get() = page == null && !isStart
 
+    private companion object {
+        var last = 0L
+    }
+
     class Failed(val url: String, val failure: Failure, val detail: String)
+
+    class Upgrade(val from: String, val to: String) {
+        val at = SystemClock.elapsedRealtime()
+
+        /** The site sent a page over https. */
+        var answered = false
+    }
 
     /** Shown above the address bar after a tab changed engines. */
     enum class Notice { FullOnce, FullAlways, FullForPassword, FullAfterCrash, FastOnce, FastAlways, MediaInFast }
@@ -44,11 +65,16 @@ class Tabs(private val store: Store) {
     lateinit var selected: Tab
         private set
 
+    /** Ordinary tabs closed lately, newest first, each with the place it had. Private tabs are never in here. */
+    val closed = ArrayList<Pair<Tab, Int>>()
+
     val shown get() = all.filter { it.private == selected.private }
 
     fun restore() {
         val (saved, at) = store.loadTabs()
-        saved.mapTo(all) { s -> Tab(false, s.url, s.title).apply { engine = s.engine; usedAt = s.at } }
+        fun tab(s: SavedTab) = Tab(false, s.url, s.title).apply { engine = s.engine; usedAt = s.at }
+        saved.mapTo(all, ::tab)
+        store.loadClosed().mapTo(closed) { tab(it) to Int.MAX_VALUE }
         if (all.isEmpty()) all += Tab(false)
         selected = all.getOrElse(at) { all.last() }
     }
@@ -56,8 +82,10 @@ class Tabs(private val store: Store) {
     fun save() {
         val open = all.filter { !it.private }
         val at = open.indexOf(selected).takeIf { it >= 0 } ?: (open.size - 1)
-        store.saveTabs(open.map { SavedTab(it.url, it.title, it.engine, it.usedAt) }, at.coerceAtLeast(0))
+        store.saveTabs(open.map(::saved), at.coerceAtLeast(0))
     }
+
+    private fun saved(tab: Tab) = SavedTab(tab.url, tab.title, tab.engine, tab.usedAt)
 
     /** Next to its opener, or at the end. */
     fun add(tab: Tab) {
@@ -89,6 +117,52 @@ class Tabs(private val store: Store) {
             ?: Tab(false).also { all += it }
     }
 
+    /** Takes the tab out like [remove], and keeps it for [reopen]. */
+    fun close(tab: Tab): Tab {
+        if (tab.private || !Address.isWeb(tab.url)) return remove(tab)
+        val at = all.indexOf(tab)
+        sleep(tab)
+        val next = remove(tab)
+        tab.opener = null
+        tab.failure = null
+        tab.notice = null
+        tab.usedAt = System.currentTimeMillis()
+        closed.add(0, tab to at)
+        while (closed.size > CLOSED_LIMIT) closed.removeAt(closed.lastIndex)
+        // Where a tab has been takes some memory, so older ones only keep their address.
+        closed.drop(CLOSED_WITH_HISTORY).forEach { it.first.state = null }
+        saveClosed()
+        return next
+    }
+
+    /** Puts a closed tab back where it was. It sleeps until someone looks at it. */
+    fun reopen(tab: Tab) {
+        val entry = closed.find { it.first === tab } ?: return
+        closed.remove(entry)
+        all.add(entry.second.coerceIn(0, all.size), tab)
+        saveClosed()
+        save()
+    }
+
+    fun forgetClosed() {
+        closed.clear()
+        saveClosed()
+    }
+
+    private fun saveClosed() = store.saveClosed(closed.map { saved(it.first) })
+
+    /** Leaves one empty tab. The pages must be gone already. */
+    fun clear() {
+        all.clear()
+        all += Tab(false)
+        select(all[0])
+        forgetClosed()
+        save()
+    }
+
+    /** The tab beside the selected one, or null at the end of the row. */
+    fun beside(next: Boolean): Tab? = shown.let { it.getOrNull(it.indexOf(selected) + if (next) 1 else -1) }
+
     /** Frees the tab's page. Its address, title and history stay. */
     fun sleep(tab: Tab) {
         val page = tab.page ?: return
@@ -108,5 +182,10 @@ class Tabs(private val store: Store) {
         background.filterIndexed { i, tab ->
             background.size - i > s.awakeTabs - 1 || s.sleepAfterMinutes > 0 && tab.used < before
         }.forEach(::sleep)
+    }
+
+    private companion object {
+        const val CLOSED_LIMIT = 25
+        const val CLOSED_WITH_HISTORY = 5
     }
 }

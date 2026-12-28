@@ -14,6 +14,7 @@ data class Settings(
     val search: SearchEngine = SearchEngine.DuckDuckGo,
     val theme: Theme = Theme.System,
     val defaultEngine: Engine = Engine.Full,
+    /** Only read when the ad blocker is put in place, which is an extension now. */
     val blockAds: Boolean = true,
     /** Ask the search engine for suggestions while typing. Never in private tabs. */
     val searchSuggestions: Boolean = true,
@@ -25,6 +26,12 @@ data class Settings(
     val imagesOnWifiOnly: Boolean = false,
     val textPercent: Int = 100,
     val keepHistory: Boolean = true,
+    /** Try https for every http address, and ask before opening a site that has none. */
+    val httpsOnly: Boolean = false,
+    /** Puts Quit in the menu, which forgets everything but bookmarks, downloads and settings. */
+    val clearOnQuit: Boolean = false,
+    /** Text size in the reader. */
+    val readerPercent: Int = 100,
 )
 
 data class Visit(val url: String, val title: String, val at: Long, val count: Int)
@@ -155,17 +162,24 @@ class Store(private val dir: File, private val now: () -> Long = System::current
 
     // Tabs. Private tabs must never be passed in.
 
-    fun saveTabs(tabs: List<SavedTab>, selected: Int) = save("tabs", JSONObject().put("selected", selected).put("tabs", array(tabs) {
-        put("url", it.url).put("title", it.title).put("engine", it.engine?.name ?: "").put("at", it.at)
-    }))
+    fun saveTabs(tabs: List<SavedTab>, selected: Int) = save("tabs", JSONObject().put("selected", selected).put("tabs", tabs(tabs)))
 
     fun loadTabs(): Pair<List<SavedTab>, Int> {
         val o = obj("tabs") ?: return emptyList<SavedTab>() to 0
-        val tabs = o.optJSONArray("tabs")?.objects()?.map { t ->
-            SavedTab(t.getString("url"), t.getString("title"), Engine.entries.find { it.name == t.optString("engine") }, t.optLong("at"))
-        }.orEmpty()
-        return tabs to o.optInt("selected")
+        return o.optJSONArray("tabs")?.objects()?.map(::tab).orEmpty() to o.optInt("selected")
     }
+
+    /** Tabs closed lately, newest first. They tell where someone has been, so without history they aren't kept. */
+    fun saveClosed(tabs: List<SavedTab>) = save("closed", tabs(if (settings.keepHistory) tabs else emptyList()))
+
+    fun loadClosed(): List<SavedTab> = ArrayList<SavedTab>().apply { list("closed") { add(tab(it)) } }
+
+    private fun tabs(tabs: List<SavedTab>) = array(tabs) {
+        put("url", it.url).put("title", it.title).put("engine", it.engine?.name ?: "").put("at", it.at)
+    }
+
+    private fun tab(o: JSONObject) =
+        SavedTab(o.getString("url"), o.getString("title"), Engine.entries.find { it.name == o.optString("engine") }, o.optLong("at"))
 
     // Files
 
@@ -173,7 +187,8 @@ class Store(private val dir: File, private val now: () -> Long = System::current
         save("settings", JSONObject().put("search", search.name).put("theme", theme.name).put("defaultEngine", defaultEngine.name)
             .put("blockAds", blockAds).put("searchSuggestions", searchSuggestions).put("sleepAfterMinutes", sleepAfterMinutes)
             .put("awakeTabs", awakeTabs).put("sleepOnLeave", sleepOnLeave).put("imagesOnWifiOnly", imagesOnWifiOnly)
-            .put("textPercent", textPercent).put("keepHistory", keepHistory))
+            .put("textPercent", textPercent).put("keepHistory", keepHistory)
+            .put("httpsOnly", httpsOnly).put("clearOnQuit", clearOnQuit).put("readerPercent", readerPercent))
     }
 
     private fun readSettings(o: JSONObject): Settings {
@@ -184,7 +199,8 @@ class Store(private val dir: File, private val now: () -> Long = System::current
             o.optBoolean("searchSuggestions", d.searchSuggestions), o.optInt("sleepAfterMinutes", d.sleepAfterMinutes),
             o.optInt("awakeTabs", d.awakeTabs), o.optBoolean("sleepOnLeave", d.sleepOnLeave),
             o.optBoolean("imagesOnWifiOnly", d.imagesOnWifiOnly), o.optInt("textPercent", d.textPercent),
-            o.optBoolean("keepHistory", d.keepHistory),
+            o.optBoolean("keepHistory", d.keepHistory), o.optBoolean("httpsOnly", d.httpsOnly),
+            o.optBoolean("clearOnQuit", d.clearOnQuit), o.optInt("readerPercent", d.readerPercent),
         )
     }
 

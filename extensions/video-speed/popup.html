@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Popup</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { width: 260px; margin: 0; padding: 16px; box-sizing: border-box; font: 15px/1.4 system-ui, sans-serif; color: light-dark(#241a23, #f1eaf0); background: light-dark(#fcfbfd, #2a212a); }
+  p { margin: 0 0 12px; overflow-wrap: anywhere; }
+  label { display: flex; gap: 10px; align-items: center; min-height: 32px; cursor: pointer; }
+  input[type=checkbox] { width: 20px; height: 20px; margin: 0; accent-color: #8e1231; }
+  small { display: block; margin-top: 10px; font-size: 13px; color: light-dark(#5f545e, #bdb0bb); }
+  #speeds { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 10px; }
+  button { font: inherit; min-height: 36px; border: 1px solid light-dark(#cfc6d0, #54474f); border-radius: 8px; background: none; color: inherit; cursor: pointer; }
+  button[aria-pressed=true] { background: #8e1231; border-color: #8e1231; color: #fff; }
+</style>
+<p id="state">Looking for a video…</p>
+<div id="speeds"></div>
+<label><input type="checkbox" id="keys"> Use keys on the page</label>
+<small>S is slower, D is faster, R is normal.</small>
+<script src="popup.js"></script>

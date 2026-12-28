@@ -31,6 +31,7 @@ pub struct Settings {
     pub theme: Theme,
     /// Engine for sites without a choice of their own.
     pub default_engine: EngineKind,
+    /// From before the ad blocker was an extension: whether that one starts switched on.
     pub block_ads: bool,
     /// Background tabs sleep after this many minutes; 0 turns it off.
     pub sleep_after_minutes: u32,

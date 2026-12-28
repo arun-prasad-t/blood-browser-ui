@@ -11,6 +11,7 @@ import android.os.Looper
 import android.util.Base64
 import android.widget.EditText
 import android.view.ViewGroup
+import com.bloodkite.browser.addons.Addons
 import com.bloodkite.browser.blood.Blood
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Engine
@@ -29,6 +30,9 @@ class FastPage(
     private val blood: Blood,
     private val settings: () -> Settings,
     private val context: String?,
+    private val addons: Addons,
+    private val tab: Long,
+    private val private: Boolean,
 ) : Page, FastView.Source {
     override val engine = Engine.Fast
     override val view = FastView(activity, this)
@@ -56,6 +60,19 @@ class FastPage(
     private var pageX = 0f
     private var pageY = 0f
     private var mediaTold = ""
+
+    /** The worlds of extensions in the main frame as it is now, with the number that the engine gave them. */
+    private val worlds = HashMap<String, Int>()
+    private val bound = HashSet<String>()
+
+    /** What the engine calls the scripts that it was given for extensions. */
+    private val scripts = ArrayList<String>()
+
+    /** Grows when the scripts change, so that names that come late are for scripts that have to go. */
+    private var scriptsAge = 0
+
+    /** The host whose rules on what to block the engine has. */
+    private var rulesFor: String? = null
 
     /** The pictures no longer show what the page looks like. */
     private var changed = true
@@ -89,6 +106,7 @@ class FastPage(
                     send("Runtime.enable")
                     send("Runtime.addBinding", "name" to TELL)
                     send("Page.addScriptToEvaluateOnNewDocument", "source" to SETUP)
+                    renewAddons()
                     waitingUrl?.let(::load)
                 }
             }
@@ -105,6 +123,8 @@ class FastPage(
             answer(r?.optJSONObject("result")?.opt("value"))
         }
 
+    override fun ask(script: String, answer: (String?) -> Unit) = run(script) { answer(it as? String) }
+
     private fun event(method: String, params: JSONObject) {
         if (destroyed) return
         when (method) {
@@ -113,6 +133,7 @@ class FastPage(
                 if (frame.has("parentId")) return
                 val url = frame.getString("url")
                 if (url == "about:blank") return
+                followRules(url)
                 generation++
                 pageX = 0f
                 pageY = 0f
@@ -136,13 +157,74 @@ class FastPage(
                 look()
             }
             // Pictures of a page that only scrolled are still good.
-            "Runtime.bindingCalled" -> if (params.optString("name") == TELL) look(params.optString("payload") != "scroll")
+            "Runtime.bindingCalled" -> {
+                val name = params.optString("name")
+                if (name == TELL) look(params.optString("payload") != "scroll")
+                else if (name.startsWith(SEND)) hear(name.removePrefix(SEND), params.optInt("executionContextId"), params.optString("payload"))
+            }
+            "Runtime.executionContextCreated" -> {
+                val made = params.getJSONObject("context")
+                val about = made.optJSONObject("auxData")
+                if (about?.optString("frameId") == target?.id && about?.optBoolean("isDefault") != true) worlds[made.optString("name")] = made.getInt("id")
+            }
+            "Runtime.executionContextDestroyed" -> worlds.values.remove(params.optInt("executionContextId"))
+            "Runtime.executionContextsCleared" -> worlds.clear()
             "Page.javascriptDialogOpening" -> dialog(params)
             "Inspector.targetCrashed" -> {
                 target?.let(blood::close)
                 target = null
                 host.onSwitchNeeded(SwitchReason.Crash)
             }
+        }
+    }
+
+    // Extensions
+
+    override fun renewAddons() {
+        if (target == null) return
+        val age = ++scriptsAge
+        scripts.forEach { send("Page.removeScriptToEvaluateOnNewDocument", "identifier" to it) }
+        scripts.clear()
+        val setup = addons.setup(private)
+        for ((addon, world) in setup.worlds) if (bound.add(addon)) send("Runtime.addBinding", "name" to SEND + addon, "executionContextName" to world)
+        for (script in setup.scripts) {
+            val params = arrayListOf<Pair<String, Any>>("source" to script.source)
+            script.world?.let { params += "worldName" to it }
+            send("Page.addScriptToEvaluateOnNewDocument", *params.toTypedArray()) { made, _ ->
+                val name = made?.optString("identifier") ?: return@send
+                if (age == scriptsAge) scripts += name else send("Page.removeScriptToEvaluateOnNewDocument", "identifier" to name)
+            }
+        }
+    }
+
+    private fun followRules(url: String, always: Boolean = false) {
+        val site = Address.host(url).orEmpty()
+        if (site == rulesFor && !always) return
+        rulesFor = site
+        send("Network.setBlockedURLs", "urls" to addons.patterns(site, private))
+    }
+
+    override fun rulesChanged() {
+        rulesFor?.let { followRules("https://$it/", true) }
+    }
+
+    /** A script of an extension said something: a number for the answer, a colon and a text. */
+    private fun hear(addon: String, world: Int, said: String) {
+        // The number becomes part of a script, and a page could try to imitate us.
+        val number = said.substringBefore(':').toLongOrNull() ?: return
+        addons.hear(addon, "content", tab, said.substringAfter(':')) { answer ->
+            val script = "{const w=globalThis.__addonWaits,done=w?.all.get($number);w?.all.delete($number);done?.(${JSONObject.quote(answer)})}"
+            // Styles of extensions don't show up as a change of the page.
+            send("Runtime.evaluate", "expression" to script, "contextId" to world) { _, _ -> look() }
+        }
+    }
+
+    override fun runAddon(addon: String, world: String?, script: String) {
+        fun run(at: Int?) = send("Runtime.evaluate", *listOfNotNull("expression" to script, at?.let { "contextId" to it }).toTypedArray()) { _, _ -> look() }
+        val known = worlds[world]
+        if (world == null || known != null) return run(known)
+        send("Page.createIsolatedWorld", "frameId" to (target?.id ?: return), "worldName" to world) { made, _ ->
+            made?.optInt("executionContextId")?.takeIf { it != 0 }?.let { run(it) }
         }
     }
 
@@ -308,6 +390,7 @@ class FastPage(
         host.onProgress(10)
         if (target == null) return open()
         waitingUrl = null
+        followRules(url)
         send("Page.navigate", "url" to url) { r, error ->
             val problem = r?.optString("errorText").orEmpty().ifEmpty { error.orEmpty() }
             if (destroyed || problem.isEmpty() || r?.optBoolean("isDownload") == true || problem == "net::ERR_ABORTED") return@send
@@ -426,6 +509,7 @@ class FastPage(
     override fun applySettings() = onResized()
 
     override fun destroy() {
+        addons.pageGone(tab)
         destroyed = true
         view.stopEditing()
         view.clear()
@@ -437,6 +521,9 @@ class FastPage(
     private companion object {
         /** What the page calls to say that it changed. */
         const val TELL = "__bloodkiteChanged"
+
+        /** What scripts of extensions call, with the extension after it: `BINDING` in `crates/extensions/src/devtools.rs`. */
+        const val SEND = "addonSend-"
         const val DESKTOP_WIDTH = 980
         const val MAX_WIDTH = 1600f
         const val LOOK_GAP = 120L

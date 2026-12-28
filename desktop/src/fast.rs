@@ -2,7 +2,6 @@
 
 use crate::memory::Meter;
 use blood_engine::{Engine, Event, Modifiers, MouseButton, Options, PageId};
-use bloodkite_core::Blocklist;
 use eframe::egui::{self, CursorIcon, Key};
 use std::{
     path::{Path, PathBuf},
@@ -15,10 +14,9 @@ pub struct Fast {
 }
 
 impl Fast {
-    pub fn start(program: &Path, profile: PathBuf, downloads: PathBuf, block: bool, meter: &Meter, ctx: &egui::Context) -> std::io::Result<Self> {
-        let blocked = if block { Blocklist::default().url_patterns() } else { Vec::new() };
+    pub fn start(program: &Path, profile: PathBuf, downloads: PathBuf, meter: &Meter, ctx: &egui::Context) -> std::io::Result<Self> {
         let ctx = ctx.clone();
-        let options = Options { program: program.into(), profile, downloads, blocked };
+        let options = Options { program: program.into(), profile, downloads };
         let (engine, events) = Engine::start(options, move || ctx.request_repaint())?;
         meter.blood.store(engine.process_id(), Ordering::Relaxed);
         Ok(Self { engine, events })

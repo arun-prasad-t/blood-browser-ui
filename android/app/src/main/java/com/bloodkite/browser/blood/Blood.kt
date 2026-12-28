@@ -19,12 +19,12 @@ import java.util.concurrent.Executors
  * standard input and output. No port is opened. Everything here is called on the main thread, and answers and
  * events come back on it.
  */
-class Blood(private val context: Context, private val blocks: (String) -> Boolean) {
+class Blood(private val context: Context) {
     fun interface Listener {
         fun onEvent(method: String, params: JSONObject)
     }
 
-    private class Run(val process: Process, val out: OutputStream, val proxy: FilterProxy)
+    private class Run(val process: Process, val out: OutputStream, val proxy: Proxy)
 
     private val main = Handler(Looper.getMainLooper())
     private val writer = Executors.newSingleThreadExecutor { Thread(it, "blood-out").apply { isDaemon = true } }
@@ -51,7 +51,7 @@ class Blood(private val context: Context, private val blocks: (String) -> Boolea
     private fun start(): Run? {
         run?.let { return it }
         if (!supported) return null
-        val proxy = FilterProxy(blocks)
+        val proxy = Proxy()
         // ProcessBuilder can't pass descriptors 3 and 4, which --remote-debugging-pipe uses, so the shell moves them.
         val script = "exec \"\$0\" \"\$@\" 3<&0 4>&1 >/dev/null </dev/null"
         val process = try {

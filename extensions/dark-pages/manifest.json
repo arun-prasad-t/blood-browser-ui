@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Dark pages",
+  "version": "1.0",
+  "description": "Turns light pages dark. Pages that are dark already stay as they are.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "dark-pages@bloodkite"
+    }
+  },
+  "icons": {
+    "48": "icon.svg"
+  },
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "action": {
+    "default_title": "Dark pages",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}
