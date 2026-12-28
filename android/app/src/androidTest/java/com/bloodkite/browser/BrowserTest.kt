@@ -413,6 +413,8 @@ class BrowserTest {
         open("/two")
         until("Pages open in fast mode") { fast { it.pictureBytes > 0 } }
         movedToFull("/basket", "Basket kept", "Switched to full mode to play video and sound")
+        // Later tests look at the cookies of the same site.
+        onMain { android.webkit.CookieManager.getInstance().removeAllCookies(null) }
         movedToFull("/password", "Sign in page", "Switched to full mode to keep your sign-in safe")
         assertEquals("The site is remembered after a sign-in page", Engine.Full, app.store.engineFor(base))
         movedToFull("/robot", "Robot page", "Switched to full mode because this site turns fast mode away")
