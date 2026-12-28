@@ -1,4 +1,4 @@
-//! Light Browser for Linux, macOS and Windows.
+//! Bloodkite for Linux, macOS and Windows.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -13,7 +13,7 @@ mod theme;
 mod ui;
 
 use app::App;
-use browser_core::Store;
+use bloodkite_core::Store;
 use smoke::Smoke;
 use eframe::egui::{self, vec2, ViewportBuilder};
 use std::{
@@ -21,7 +21,7 @@ use std::{
     path::PathBuf,
 };
 
-const NAME: &str = "Light Browser";
+const NAME: &str = "Bloodkite";
 
 struct Window {
     app: App,
@@ -64,9 +64,10 @@ fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| ".".into())
 }
 
-/// The folder for everything the browser keeps.
+/// The folder for everything the browser keeps. It has the name of the first test builds, so that
+/// their tabs and bookmarks are still found.
 fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LIGHT_BROWSER_DATA") {
+    if let Some(dir) = std::env::var_os("BLOODKITE_DATA") {
         return dir.into();
     }
     let base = if cfg!(windows) {
@@ -88,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let folder = match smoke {
-        Some(_) => std::env::temp_dir().join(format!("light-browser-smoke-{}", std::process::id())),
+        Some(_) => std::env::temp_dir().join(format!("bloodkite-smoke-{}", std::process::id())),
         None => data_dir(),
     };
     let store = Store::open(folder)?;
@@ -105,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(NAME)
-            .with_app_id("light-browser")
+            .with_app_id("bloodkite")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?)
             .with_inner_size(vec2(1280.0, 800.0))
             .with_min_inner_size(vec2(640.0, 420.0)),

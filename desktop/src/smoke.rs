@@ -1,11 +1,11 @@
-//! `light-browser --smoke` checks that the engines work on this computer: it loads a page of its
+//! `bloodkite --smoke` checks that the engines work on this computer: it loads a page of its
 //! own in each mode, looks for a word in it, and ends with exit code 0 or 1.
 
 use crate::{
     app::{App, Do},
     tab::Notice,
 };
-use browser_core::EngineKind;
+use bloodkite_core::EngineKind;
 use eframe::egui;
 use std::{
     io::{Read, Write},

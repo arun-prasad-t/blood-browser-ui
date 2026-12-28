@@ -9,7 +9,7 @@ use crate::{
     theme::{self, Palette},
 };
 use blood_engine::{Event, Need, PageId};
-use browser_core::{now, resolve, site_of, Download, DownloadState, EngineKind, SavedTab, Store, Suggestion, SwitchReason, Theme};
+use bloodkite_core::{now, resolve, site_of, Download, DownloadState, EngineKind, SavedTab, Store, Suggestion, SwitchReason, Theme};
 use eframe::egui::{self, ColorImage, Rect, TextureOptions, ViewportCommand};
 use std::{
     path::PathBuf,
@@ -1030,7 +1030,7 @@ impl App {
             });
         });
         self.pick_colors(ctx);
-        let title = format!("{} - Light Browser", self.tab().name());
+        let title = format!("{} - Bloodkite", self.tab().name());
         if title != self.window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.window_title = title;

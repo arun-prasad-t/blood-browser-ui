@@ -35,11 +35,11 @@
 
   let spot = -1;
   let sheet;
-  addEventListener('light-browser-find', (e) => {
+  addEventListener('bloodkite-find', (e) => {
     const [text, back, restart] = e.detail ?? [];
     const selection = getSelection();
     selection.removeAllRanges();
-    window.CSS?.highlights?.delete('light-browser-find');
+    window.CSS?.highlights?.delete('bloodkite-find');
     const wanted = String(text ?? '').toLowerCase();
     if (!wanted || !document.body) return tell('found:0/0');
     const spots = [];
@@ -61,10 +61,10 @@
     if (window.CSS?.highlights) {
       if (!sheet) {
         sheet = new CSSStyleSheet();
-        sheet.replaceSync('::highlight(light-browser-find) { background-color: #ffd54a; color: #000 }');
+        sheet.replaceSync('::highlight(bloodkite-find) { background-color: #ffd54a; color: #000 }');
         document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
       }
-      CSS.highlights.set('light-browser-find', new Highlight(range));
+      CSS.highlights.set('bloodkite-find', new Highlight(range));
     }
     const r = range.getBoundingClientRect();
     if (r.top < 0 || r.bottom > innerHeight) range.startContainer.parentElement.scrollIntoView({ block: 'center' });

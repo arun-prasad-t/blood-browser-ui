@@ -25,19 +25,19 @@ jobs:
       - run: sh desktop/package/linux.sh
       - name: Install the package and run it
         run: |
-          sudo apt-get install -y ./dist/light-browser-linux-x64.deb
+          sudo apt-get install -y ./dist/bloodkite-linux-x64.deb
           mkdir -p shots
           xvfb-run -a -s "-screen 0 1360x860x24" sh -c '
             openbox & sleep 1
             (for i in 1 2 3 4 5 6; do sleep 3; import -window root shots/linux-$i.png; done) &
-            timeout 150 light-browser --smoke'
+            timeout 150 bloodkite --smoke'
       - uses: actions/upload-artifact@v4
-        with: { name: light-browser-linux, path: dist/* }
+        with: { name: bloodkite-linux, path: dist/* }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: screenshots-linux, path: shots/*, if-no-files-found: ignore }
       - name: Tests
-        run: BLOOD_BROWSER_BIN=$(ls -d "$PWD"/target/package/light-browser-*/blood-browser) cargo test --locked
+        run: BLOOD_BROWSER_BIN=$(ls -d "$PWD"/target/package/bloodkite-*/blood-browser) cargo test --locked
 
   macos:
     # Macs with Apple silicon are often all taken at GitHub, and this one builds for both kinds.
@@ -54,9 +54,9 @@ jobs:
         run: |
           mkdir -p shots
           (for i in 1 2 3 4 5 6; do sleep 3; screencapture -x shots/macos-$i.png; done) &
-          perl -e 'alarm 150; exec @ARGV' "target/package/Light Browser.app/Contents/MacOS/light-browser" --smoke
+          perl -e 'alarm 150; exec @ARGV' "target/package/Bloodkite.app/Contents/MacOS/bloodkite" --smoke
       - uses: actions/upload-artifact@v4
-        with: { name: light-browser-macos, path: dist/* }
+        with: { name: bloodkite-macos, path: dist/* }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: screenshots-macos, path: shots/*, if-no-files-found: ignore }
@@ -68,14 +68,14 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/download-artifact@v4
-        with: { name: light-browser-macos }
+        with: { name: bloodkite-macos }
       - name: Run it
         run: |
           mkdir -p shots
-          ditto -x -k light-browser-macos.zip .
-          codesign --verify --deep "Light Browser.app"
+          ditto -x -k bloodkite-macos.zip .
+          codesign --verify --deep "Bloodkite.app"
           (for i in 1 2 3 4 5 6; do sleep 3; screencapture -x shots/apple-silicon-$i.png; done) &
-          perl -e 'alarm 150; exec @ARGV' "Light Browser.app/Contents/MacOS/light-browser" --smoke
+          perl -e 'alarm 150; exec @ARGV' "Bloodkite.app/Contents/MacOS/bloodkite" --smoke
       - name: Pictures in the log
         if: always()
         continue-on-error: true
@@ -93,16 +93,16 @@ jobs:
       - name: Pack
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist, "target/package/Light Browser" | Out-Null
-          Copy-Item target/release/light-browser.exe "target/package/Light Browser/Light Browser.exe"
-          Copy-Item desktop/assets/AtkinsonHyperlegibleNext-OFL.txt "target/package/Light Browser/FONT-LICENCE.txt"
-          Compress-Archive "target/package/Light Browser" dist/light-browser-windows-x64.zip
+          New-Item -ItemType Directory -Force dist, "target/package/Bloodkite" | Out-Null
+          Copy-Item target/release/bloodkite.exe "target/package/Bloodkite/Bloodkite.exe"
+          Copy-Item desktop/assets/AtkinsonHyperlegibleNext-OFL.txt "target/package/Bloodkite/FONT-LICENCE.txt"
+          Compress-Archive "target/package/Bloodkite" dist/bloodkite-windows-x64.zip
       - name: Run it
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force shots | Out-Null
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $p = Start-Process "target/package/Light Browser/Light Browser.exe" --smoke -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+          $p = Start-Process "target/package/Bloodkite/Bloodkite.exe" --smoke -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
           $null = $p.Handle
           foreach ($i in 1..40) {
             Start-Sleep 3
@@ -118,7 +118,7 @@ jobs:
           if (-not $p.HasExited) { $p.Kill(); throw "It didn't finish" }
           if ($p.ExitCode -ne 0) { throw "It ended with code $($p.ExitCode)" }
       - uses: actions/upload-artifact@v4
-        with: { name: light-browser-windows, path: dist/* }
+        with: { name: bloodkite-windows, path: dist/* }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: screenshots-windows, path: shots/*, if-no-files-found: ignore }

@@ -1,4 +1,4 @@
-# Light browser (prototype)
+# Bloodkite (prototype)
 
 A browser for Android, macOS, Linux and Windows with two engines:
 

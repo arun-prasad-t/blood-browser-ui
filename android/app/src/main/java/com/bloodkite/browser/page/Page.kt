@@ -1,0 +1,64 @@
+package com.bloodkite.browser.page
+
+import android.os.Bundle
+import android.view.View
+import com.bloodkite.browser.core.Engine
+
+/** Why a fast page can't stay in fast mode. */
+enum class SwitchReason { Password, Media, Crash }
+
+enum class Failure { NotFound, Offline, Insecure, Other }
+
+/** What was under a long press. */
+data class Held(val link: String?, val image: String?)
+
+/** One open page in one engine. The same interface for both, so the browser around it doesn't care which. */
+interface Page {
+    val engine: Engine
+    val view: View
+    val canGoBack: Boolean
+    val canGoForward: Boolean
+
+    /** Plays sound or video, so it must stay awake. */
+    val playing get() = false
+
+    fun load(url: String)
+    fun reload()
+    fun stop()
+    fun back()
+    fun forward()
+
+    /** Empty text ends the search. */
+    fun find(text: String)
+    fun findNext(forward: Boolean)
+
+    fun setDesktop(on: Boolean)
+
+    /** Something to hand to [restore] later, or null if only the address matters. */
+    fun save(): Bundle?
+    fun restore(state: Bundle): Boolean
+
+    fun shown()
+    fun hidden()
+    fun applySettings()
+    fun destroy()
+}
+
+/** What a page tells the browser. */
+interface PageHost {
+    fun onAddress(url: String)
+    fun onTitle(title: String)
+
+    /** 0 to 100, and 100 when done. */
+    fun onProgress(percent: Int)
+    fun onNavigationChanged()
+    fun onFailure(url: String, failure: Failure, detail: String)
+    fun onFound(current: Int, total: Int)
+    fun onHeld(held: Held)
+    fun onSwitchNeeded(reason: SwitchReason)
+
+    /** True if the browser opened the address itself, in another engine or another app. */
+    fun takesOver(url: String, byGesture: Boolean): Boolean
+    fun openTab(url: String)
+    fun onDownload(url: String, name: String?, type: String?, agent: String?)
+}

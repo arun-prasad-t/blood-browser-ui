@@ -3,15 +3,15 @@ name = "desktop"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Light Browser"
+description = "Bloodkite"
 
 [[bin]]
-name = "light-browser"
+name = "bloodkite"
 path = "src/main.rs"
 
 [dependencies]
 blood-engine = { path = "../crates/blood-engine" }
-browser-core = { path = "../crates/core" }
+bloodkite-core = { path = "../crates/core" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "x11"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 serde_json.workspace = true
