@@ -64,6 +64,7 @@ import com.bloodkite.browser.addons.Addon
 import com.bloodkite.browser.addons.Addons
 import com.bloodkite.browser.addons.Collection
 import com.bloodkite.browser.addons.Offer
+import com.bloodkite.browser.blood.Cookies
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Download
 import com.bloodkite.browser.core.Engine
