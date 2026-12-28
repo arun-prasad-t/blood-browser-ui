@@ -50,7 +50,7 @@ All versions, with checksums, are on the [releases page](https://github.com/arun
 
 - Fast mode plays no video or sound, and some pages look wrong in it. The button next to the address, or the menu on Android, changes the mode.
 - A site that asked for a password opens in full mode from then on. Settings lists these sites.
-- The two modes keep separate cookies. Those from fast mode go along the first time a site moves to full mode, except on macOS.
+- The two modes keep separate cookies. Those from fast mode go along the first time a site moves to full mode.
 - On Android, extensions need a recent Android System WebView to change pages. With an older one they can only block.
 
 ## Build it yourself

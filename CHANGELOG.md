@@ -9,7 +9,7 @@ The newest version comes first. The text of a version is also shown with its rel
 - Pages open in fast mode, with the Blood engine, on Android, Linux and Macs with Apple silicon. You no longer have to turn it on.
 - A page that asks for a password, plays video, checks for bots, draws in 3D, freezes or stays blank moves to full mode by itself. A small message says why.
 - The next site opens in fast mode again. Sites where you may be signed in stay in full mode, and Settings lists them.
-- Your basket and other cookies go along when a site moves to full mode for the first time. Not on macOS yet.
+- Your basket and other cookies go along when a site moves to full mode for the first time.
 - Blood 0.1.10. On Android it now keeps its cookies when you close the app.
 - On Android, pages open in full mode when a screen reader is on.
 

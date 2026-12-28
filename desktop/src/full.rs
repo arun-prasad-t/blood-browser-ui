@@ -185,8 +185,7 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
     }
     let view = builder.build_as_child(window)?;
     setup.addons.block(&view, private, setup.url);
-    // On a Mac this waits for the system inside our own event loop, which nobody has tried yet.
-    if !cfg!(target_os = "macos") && !setup.cookies.is_empty() {
+    if !setup.cookies.is_empty() {
         carry(&view, setup.url, setup.cookies);
     }
     setup.addons.plan(tab, setup.own, private).start(&view, setup.url);
@@ -197,13 +196,28 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
 /// full mode already knows keeps its own: those may hold a sign-in.
 fn carry(view: &WebView, url: &str, cookies: &[Cookie]) {
     use wry::cookie::{time::OffsetDateTime, SameSite};
-    if !view.cookies_for_url(url).is_ok_and(|known| known.is_empty()) {
+    // On a Mac the library compares whole host names, so it would miss a sign-in kept for all of a domain.
+    let known = if cfg!(target_os = "macos") {
+        let host = crate::addons::host_of(url);
+        view.cookies().map(|all| all.iter().any(|c| c.domain().is_some_and(|d| covers(d, &host))))
+    } else {
+        view.cookies_for_url(url).map(|known| !known.is_empty())
+    };
+    if known.unwrap_or(true) {
         return;
     }
-    for c in cookies {
+    // A Mac refuses a cookie without these, and the library then ends the whole app.
+    for c in cookies.iter().filter(|c| !c.name.is_empty() && !c.domain.is_empty() && c.path.starts_with('/')) {
         // The library takes one leading dot away, and without any the cookie wouldn't reach subdomains.
         let domain = if c.domain.starts_with('.') { format!(".{}", c.domain) } else { c.domain.clone() };
-        let mut cookie = wry::cookie::Cookie::build((c.name.clone(), c.value.clone())).domain(domain).path(c.path.clone()).http_only(c.http_only).secure(c.secure);
+        let mut cookie = wry::cookie::Cookie::build((c.name.clone(), c.value.clone())).domain(domain).path(c.path.clone());
+        // Left out when they are off: a Mac may take the mere presence of these for a yes.
+        if c.http_only {
+            cookie = cookie.http_only(true);
+        }
+        if c.secure {
+            cookie = cookie.secure(true);
+        }
         if let Some(at) = c.expires.and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok()) {
             cookie = cookie.expires(at);
         }
@@ -212,7 +226,28 @@ fn carry(view: &WebView, url: &str, cookies: &[Cookie]) {
             Some("None") => cookie.same_site(SameSite::None),
             _ => cookie.same_site(SameSite::Lax),
         };
-        let _ = view.set_cookie(&cookie.build());
+        // On a Mac each may wait for up to a second, so one that gets no answer is the last.
+        if view.set_cookie(&cookie.build()).is_err() && cfg!(target_os = "macos") {
+            return;
+        }
+    }
+}
+
+/// Whether a cookie for `domain` may go to `host`.
+fn covers(domain: &str, host: &str) -> bool {
+    let domain = domain.trim_start_matches('.');
+    host == domain || host.strip_suffix(domain).is_some_and(|rest| !domain.is_empty() && rest.ends_with('.'))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_cookie_covers_its_domain_and_what_is_below() {
+        assert!(super::covers(".shop.example", "shop.example"));
+        assert!(super::covers("shop.example", "www.shop.example"));
+        assert!(!super::covers("shop.example", "myshop.example"));
+        assert!(!super::covers("www.shop.example", "shop.example"));
+        assert!(!super::covers("", "shop.example"));
     }
 }
 
