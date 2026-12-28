@@ -90,8 +90,15 @@ class FullPage(
     private var desktop = false
     private var failed = false
 
-    /** The next page may play sound by itself, because it is there for a tap in fast mode. */
+    /**
+     * The next page may play sound by itself, because it is there for a tap in fast mode. Set it before the page is
+     * loaded: `onPageStarted` comes too late for the page's own first try.
+     */
     var playsAtOnce = false
+        set(value) {
+            field = value
+            if (value) view.settings.mediaPlaybackRequiresUserGesture = false
+        }
 
     /** The address this view is on its way to. */
     private var pending = ""
