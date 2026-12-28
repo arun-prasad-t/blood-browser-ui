@@ -40,9 +40,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.MethodSorters
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.net.URL
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -75,6 +77,9 @@ class BrowserTest {
         "/kept" to "<title>Kept page</title><h1>Still here</h1>",
         "/ads" to "<title>Page with ads</title><h1>News</h1><script>addEventListener('load',()=>fetch('/loaded'))</script><script src='http://ADS/ad.js'></script>",
         "/addon" to "<title>Extension page</title><h1>Plain page</h1><script>document.documentElement.dataset.sees=typeof window.browser+' '+typeof window.bloodkiteChannel</script>",
+        "/bright" to """<title>Bright page</title><style>body{background:#fff;color:#000}</style><h1>News</h1><script src="https://www.google-analytics.com/analytics.js"></script>
+            <script>setInterval(()=>fetch('/seen?'+[getComputedStyle(document.body).color,typeof ga,typeof gaplugins].join('|')),1000)</script>""",
+        "/stop" to "open", "/from" to "open", "/file" to "open", "/to" to "moved",
         "/files" to "<title>Files page</title><a href='/notes.bin' style='font-size:40px'>Get notes</a>",
         "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
             <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
@@ -449,7 +454,7 @@ class BrowserTest {
         val ads = onMain { app.addons.adBlocker()!! }
         fun rules(change: String) {
             var answer = ""
-            onMain { app.addons.hear(ads.uuid, "popup", null, """{"e":"test","m":"declarativeNetRequest.updateDynamicRules","a":[$change]}""") { answer = it } }
+            onMain { app.addons.hear(ads.uuid, "popup", null, """{"e":"test","m":"declarativeNetRequest.updateDynamicRules","a":[$change]}""", null) { answer = it } }
             assertEquals("""{"v":null}""", answer)
         }
         rules("""{"addRules":[{"id":99,"action":{"type":"block"},"condition":{"urlFilter":"||$otherAddress:"}}]}""")
@@ -621,11 +626,15 @@ class BrowserTest {
         ZipOutputStream(file.outputStream()).use { zip ->
             mapOf(
                 "manifest.json" to """{"manifest_version":3,"name":"Test extension","version":"1.0","browser_specific_settings":{"gecko":{"id":"test@example.com"}},
+                    "permissions":["webRequest","webRequestBlocking"],"host_permissions":["http://127.0.0.1/*"],"web_accessible_resources":[{"resources":["page.css"],"matches":["<all_urls>"]}],
                     "background":{"scripts":["back.js"]},"content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["page.js"],"css":["page.css"]}]}""",
-                "back.js" to "browser.runtime.onMessage.addListener(async (text, sender) => text + ' ' + new URL(sender.tab.url).pathname);",
+                "back.js" to "browser.runtime.onMessage.addListener(async (text, sender) => text + ' ' + new URL(sender.tab.url).pathname);" +
+                    """browser.webRequest.onBeforeRequest.addListener(({url})=>({cancel:url.endsWith('/stop'),redirectUrl:url.endsWith('/from')?url.replace('from','to'):
+                    url.endsWith('/file')?browser.runtime.getURL('page.css'):undefined}),{urls:['http://127.0.0.1/*']},['blocking']);""",
                 "page.css" to "h1{color:rgb(1,2,3)}",
                 "page.js" to """(async()=>{const said=await browser.runtime.sendMessage('heard');const h=document.querySelector('h1');
-                    h.textContent='Changed page';fetch('/result?'+[said,getComputedStyle(h).color,document.documentElement.dataset.sees].join('|'))})()""",
+                    h.textContent='Changed page';const get=async p=>{try{const r=await fetch(p);return r.ok?(await r.text()).slice(-5):'none'}catch{return'none'}};
+                    fetch('/result?'+[said,getComputedStyle(h).color,document.documentElement.dataset.sees,await get('/stop'),await get('/from'),await get('/file')].join('|'))})()""",
             ).forEach { (name, text) -> zip.putNextEntry(ZipEntry(name)); zip.write(text.toByteArray()) }
         }
         val before = app.addons
@@ -635,7 +644,7 @@ class BrowserTest {
             asked.clear()
             open("/addon")
             until("The extension changed the page", 40) { asked.containsKey("/result") }
-            assertEquals("heard /addon|rgb(1, 2, 3)|undefined undefined", asked["/result"])
+            assertEquals("heard /addon|rgb(1, 2, 3)|undefined undefined|none|moved|2,3)}", asked["/result"]!!.trim())
             Thread.sleep(1000)
             picture("addon-${engine.name.lowercase()}")
         } finally {
@@ -671,6 +680,56 @@ class BrowserTest {
             }
         } finally {
             onMain { ours.forEach { app.addons.enable(it, false) } }
+        }
+    }
+
+    /** Two of Mozilla's collection, added the way a person does it: one that changes pages and one that watches what they load. */
+    @Test fun se_extensionsOfMozillasCollectionWork() {
+        assumeTrue("This WebView is too old for scripts of extensions", Channel.worlds)
+        val there = runCatching { (URL("https://addons.mozilla.org/api/v5/addons/search/?q=dark").openConnection() as HttpURLConnection).responseCode }.getOrDefault(0)
+        assumeTrue("Mozilla's collection can't be reached from here", there == 200)
+        open("/one")
+        page("Page one")
+        menu("Extensions")
+        find(By.text("All extensions")).click()
+        until("The button is on the screen") { device.hasObject(By.desc("Find in Mozilla’s collection")) || run { device.swipe(300, 1000, 300, 400, 20); false } }
+        find(By.desc("Find in Mozilla’s collection")).click()
+        find(By.desc("Add uBlock Origin"))
+        picture("collection")
+        val names = listOf("uBlock Origin", "Dark Reader")
+        try {
+            for (name in names) {
+                find(By.desc("Add $name")).click()
+                find(By.text("Add $name?"), 60)
+                picture("collection-question")
+                find(By.clazz("android.widget.Button").text("Add".toPattern(java.util.regex.Pattern.CASE_INSENSITIVE))).click()
+                until("$name was added") { onMain { app.addons.list().any { it.name == name && it.collection } } }
+                // Some open a page to say hello, which hides the list.
+                Thread.sleep(3000)
+                if (!device.hasObject(By.text("Mozilla’s collection")) && name != names.last()) {
+                    menu("Extensions")
+                    find(By.text("All extensions")).click()
+                    until("The button is on the screen") { device.hasObject(By.desc("Find in Mozilla’s collection")) || run { device.swipe(300, 1000, 300, 400, 20); false } }
+                    find(By.desc("Find in Mozilla’s collection")).click()
+                }
+            }
+            // It would block the same things.
+            onMain { app.addons.enable(app.addons.adBlocker()!!, false) }
+            for (engine in listOfNotNull(Engine.Full, Engine.Fast.takeIf { app.blood.supported })) {
+                app.store.rememberEngine(base, engine)
+                asked.clear()
+                open("/bright")
+                until("The page is dark and has no tracker with ${engine.name}, but ${asked["/seen"]}", 60) {
+                    asked["/seen"].let { it != null && !it.startsWith("rgb(0, 0, 0)") && it.endsWith("|function|undefined") }
+                }
+                picture("collection-${engine.name.lowercase()}")
+            }
+        } finally {
+            android.util.Log.i("Browser", "The bright page said ${asked["/seen"]}")
+            onMain {
+                app.addons.list().filter { it.name in names }.forEach(app.addons::remove)
+                app.addons.enable(app.addons.adBlocker()!!, true)
+            }
         }
     }
 

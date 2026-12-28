@@ -8,15 +8,16 @@ use crate::{
 use blood_engine::{PageId, Remote, Setup};
 use bloodkite_core::Store;
 use eframe::egui;
-use extensions::{Action, Host, Info, Kind, Offer, Platform, Rules, OURS, SCHEME};
+use extensions::{catalogue::{self, Entry}, Action, Host, Info, Kind, Offer, Platform, Requests, Rules, OURS, SCHEME};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     rc::Rc,
     sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
 };
 use wry::{
     http::{Request, Response},
@@ -30,11 +31,25 @@ pub const ORIGIN: &str = if cfg!(windows) { "https://moz-extension." } else { "m
 /// Our own ad blocker, which the settings know too.
 pub const AD_BLOCKER: &str = "ad-blocker@bloodkite";
 
-/// The answer to a request that ran on another thread.
-struct Fetched {
-    addon: String,
-    reply: u64,
-    result: Result<Value, String>,
+type Door = Box<dyn Fn(&str, Value)>;
+
+/// Answers from other threads.
+enum News {
+    /// To a request of an add-on.
+    Fetched { addon: String, reply: u64, result: Result<Value, String> },
+    Found(Result<Vec<u8>, String>),
+    /// What Mozilla's collection says about the add-on with this id.
+    About(String, Result<Vec<u8>, String>),
+    File { entry: Entry, asked: bool, result: Result<Vec<u8>, String> },
+    Updates(Vec<u8>),
+}
+
+/// A search in Mozilla's collection.
+#[derive(Default)]
+pub struct Search {
+    pub text: String,
+    pub busy: bool,
+    pub found: Option<Result<Vec<Entry>, String>>,
 }
 
 /// A question about an add-on that waits for the person.
@@ -59,13 +74,20 @@ struct Shared {
     replies: RefCell<(u64, HashMap<u64, Respond>)>,
     /// Actions for the app, which it takes in its next frame.
     rest: RefCell<Vec<Action>>,
+    /// Ways to send DevTools commands to tabs. Requests wait for them, so they are used at once.
+    doors: RefCell<HashMap<TabId, Door>>,
     ctx: egui::Context,
 }
 
 pub struct Addons {
     host: Arc<Mutex<Host>>,
     shared: Rc<Shared>,
-    fetched: (mpsc::Sender<Fetched>, mpsc::Receiver<Fetched>),
+    news: (mpsc::Sender<News>, mpsc::Receiver<News>),
+    pub search: Search,
+    /// Ids of what is on its way from Mozilla's collection.
+    pub coming: HashSet<String>,
+    /// When we last asked the host whether updates are due.
+    looked: Option<Instant>,
     backgrounds: HashMap<String, WebView>,
     pub popup: Option<Popup>,
     pub questions: Vec<Question>,
@@ -90,15 +112,19 @@ impl Addons {
             language: sys_locale::get_locale().filter(|l| l.len() >= 2 && l != "C").map_or("en-US".into(), |l| l.split('.').next().unwrap_or("en-US").replace('_', "-")),
             send: bridge::send().into(),
             origin: ORIGIN.into(),
+            requests: if cfg!(windows) { Requests::All } else { Requests::None },
         };
         let mut host = Host::open(folder, platform)?;
         host.provide(OURS, |o| o.on && (o.id() != AD_BLOCKER || block_ads))?;
-        let shared = Shared { replies: RefCell::default(), rest: RefCell::default(), ctx: ctx.clone() };
+        let shared = Shared { replies: RefCell::default(), rest: RefCell::default(), doors: RefCell::default(), ctx: ctx.clone() };
         let mut addons = Self {
             list: host.list(),
             host: Arc::new(Mutex::new(host)),
             shared: Rc::new(shared),
-            fetched: mpsc::channel(),
+            news: mpsc::channel(),
+            search: Search::default(),
+            coming: HashSet::new(),
+            looked: None,
             backgrounds: HashMap::new(),
             popup: None,
             questions: Vec::new(),
@@ -141,10 +167,11 @@ impl Addons {
                 id
             };
             if std::env::var_os("ADDON_LOG").is_some() {
-                eprintln!("{:?} {:?} {reply}: {}", said.kind, said.tab, said.text.chars().take(300).collect::<String>());
+                eprintln!("{:?} {:?} {reply}: {}", said.kind, said.tab, said.text.chars().take(900).collect::<String>());
             }
             let mut host = host.lock().unwrap();
-            host.message(&said.addon, said.kind, said.tab, &said.text, reply);
+            let frame = said.tab.and_then(|t| host.frame_of(t, said.context?));
+            host.message_in(&said.addon, said.kind, said.tab, frame, &said.text, reply);
             pass_on(&mut host, &shared);
         })
     }
@@ -154,20 +181,46 @@ impl Addons {
         let Some((addon, number, text)) = devtools::read(binding, payload) else { return };
         let number = number.to_string();
         let respond = Box::new(move |text: &str| engine.run_in(page, context, &devtools::answer(&number, text)));
-        self.hear()(Said { addon: addon.into(), kind: Kind::Content, tab: Some(tab), text: text.into(), respond });
+        self.hear()(Said { addon: addon.into(), kind: Kind::Content, tab: Some(tab), text: text.into(), context: Some(context), respond });
     }
 
     /// What a page in fast mode needs so that add-ons work in it.
-    pub fn setup(&self, url: &str, private: bool, size: (u32, u32, f64)) -> Setup {
-        let host = self.host.lock().unwrap();
+    pub fn setup(&self, tab: TabId, url: &str, private: bool, size: (u32, u32, f64)) -> Setup {
+        let mut host = self.host.lock().unwrap();
         Setup {
             url: url.into(),
             private,
             size,
+            commands: host.devtools_open(tab, private),
             blocked: self.blocked(private, &host_of(url)),
             bindings: host.worlds(private).into_iter().map(|(addon, world)| (format!("{}{addon}", devtools::BINDING), world)).collect(),
             scripts: host.scripts(private).into_iter().map(|s| (s.world, s.source)).collect(),
         }
+    }
+
+    /// Lets add-ons reach a page in fast mode that was just opened.
+    pub fn opened_fast(&self, tab: TabId, engine: Remote, page: PageId) {
+        self.shared.doors.borrow_mut().insert(tab, Box::new(move |method, params| engine.command(page, method, params)));
+    }
+
+    /// The same for a page in full mode, if its engine can do this.
+    fn opened_full(&self, tab: TabId, view: &WebView, private: bool) -> Vec<(String, Value)> {
+        let Some(door) = bridge::door(view) else { return Vec::new() };
+        self.shared.doors.borrow_mut().insert(tab, door);
+        self.host.lock().unwrap().devtools_open(tab, private)
+    }
+
+    /// Something that add-ons may want to know happened in a tab's page.
+    pub fn devtools(&mut self, tab: TabId, method: &str, params: &Value) {
+        self.with(|h| h.devtools(tab, method, params));
+    }
+
+    pub fn tab_gone(&mut self, tab: TabId) {
+        self.shared.doors.borrow_mut().remove(&tab);
+        self.with(|h| {
+            h.tab_gone(tab);
+            h.devtools_gone(tab);
+        });
     }
 
     /// Reads the add-ons' rules anew. Open pages follow with [`Addons::block`].
@@ -188,10 +241,20 @@ impl Addons {
     }
 
     /// What a tab's view needs so that add-ons work in it.
-    pub fn plan(&self, tab: TabId, own: Option<String>, private: bool) -> Plan {
-        let host = self.host.lock().unwrap();
+    pub fn plan(&self, view: &WebView, tab: TabId, own: Option<String>, private: bool) -> Plan {
         let page = own.is_some();
+        let commands = if page { Vec::new() } else { self.opened_full(tab, view, private) };
+        let host = self.host.lock().unwrap();
+        let (to, shared) = (Arc::clone(&self.host), Rc::downgrade(&self.shared));
+        let devtools = Rc::new(move |method: &str, params: Value| {
+            let Some(shared) = shared.upgrade() else { return };
+            let mut host = to.lock().unwrap();
+            host.devtools(tab, method, &params);
+            pass_on(&mut host, &shared);
+        });
         Plan {
+            commands,
+            devtools: Some(devtools),
             tab: Some(tab),
             own: own.map(|a| (a, Kind::Page)),
             worlds: if page { Vec::new() } else { host.worlds(private) },
@@ -243,7 +306,7 @@ impl Addons {
         // A web page in this view would get the add-on's rights.
         let builder = builder.with_navigation_handler(move |url| url.starts_with(&base) || url == "about:blank");
         let view = builder.build_as_child(window)?;
-        let plan = Plan { tab: None, own: Some((addon.into(), kind)), worlds: Vec::new(), scripts: Vec::new(), hear: self.hear() };
+        let plan = Plan { commands: Vec::new(), devtools: None, tab: None, own: Some((addon.into(), kind)), worlds: Vec::new(), scripts: Vec::new(), hear: self.hear() };
         plan.start(&view, url);
         Ok(view)
     }
@@ -306,9 +369,10 @@ impl Addons {
 
     /// The actions that are left for the app.
     pub fn take_actions(&mut self) -> Vec<Action> {
-        while let Ok(Fetched { addon, reply, result }) = self.fetched.1.try_recv() {
-            self.with(|h| h.fetched(&addon, reply, result));
+        while let Ok(news) = self.news.1.try_recv() {
+            self.hear_news(news);
         }
+        self.update();
         if let Some(wait) = self.with(Host::tick) {
             self.shared.ctx.request_repaint_after(wait);
         }
@@ -316,12 +380,96 @@ impl Addons {
     }
 
     pub fn fetch(&self, addon: String, reply: u64, request: http::Ask) {
-        let (sender, ctx) = (self.fetched.0.clone(), self.shared.ctx.clone());
+        self.later(move || Some(News::Fetched { addon, reply, result: http::load(request).map(http::Answer::to_json) }));
+    }
+
+    fn later(&self, work: impl FnOnce() -> Option<News> + Send + 'static) {
+        let (sender, ctx) = (self.news.0.clone(), self.shared.ctx.clone());
         std::thread::spawn(move || {
-            let result = http::load(request).map(http::Answer::to_json);
-            let _ = sender.send(Fetched { addon, reply, result });
-            ctx.request_repaint();
+            if let Some(news) = work() {
+                let _ = sender.send(news);
+                ctx.request_repaint();
+            }
         });
+    }
+
+    fn hear_news(&mut self, news: News) {
+        match news {
+            News::Fetched { addon, reply, result } => self.with(|h| h.fetched(&addon, reply, result)),
+            News::Found(answer) => {
+                self.search.busy = false;
+                self.search.found = Some(answer.and_then(|a| self.host.lock().unwrap().entries(&a)));
+            }
+            News::About(id, answer) => {
+                let entries = answer.and_then(|a| self.host.lock().unwrap().entries(&a));
+                match entries.map(|all| all.into_iter().find(|e| e.id == id)) {
+                    Ok(Some(entry)) => self.download(entry, true),
+                    Ok(None) => self.not_added(&id, "Mozilla's collection doesn't have it any more."),
+                    Err(e) => self.not_added(&id, &e),
+                }
+            }
+            News::File { entry, asked, result } => {
+                let offer = result.and_then(|bytes| self.with(|h| h.offer_entry(&entry, &bytes)));
+                self.coming.remove(&entry.id);
+                match offer {
+                    // An update that wants nothing new goes in without a question.
+                    Ok(offer) if !asked && !offer.wants_more => {
+                        if let Err(e) = self.with(|h| h.accept(offer)) {
+                            eprintln!("{} didn't update: {e}", entry.name);
+                        }
+                    }
+                    Ok(offer) => self.questions.push(Question::Add(offer)),
+                    Err(e) if asked => self.not_added(&entry.id, &e),
+                    Err(e) => eprintln!("{} didn't update: {e}", entry.name),
+                }
+            }
+            News::Updates(answer) => {
+                let newer = self.host.lock().unwrap().updates(&answer);
+                newer.into_iter().for_each(|e| self.download(e, false));
+            }
+        }
+    }
+
+    // Mozilla's collection
+
+    /// Looks for what the person typed.
+    pub fn find(&mut self) {
+        self.search.busy = true;
+        let url = self.host.lock().unwrap().search_url(&self.search.text);
+        self.later(move || Some(News::Found(load(url, 8_000_000))));
+    }
+
+    /// Loads an add-on, and then asks about it.
+    pub fn get(&mut self, id: &str) {
+        if !self.coming.insert(id.into()) {
+            return;
+        }
+        let known = self.search.found.iter().flatten().flatten().find(|e| e.id == id).cloned();
+        if let Some(entry) = known {
+            return self.download(entry, true);
+        }
+        let (id, url) = (id.to_string(), self.host.lock().unwrap().entry_url(id));
+        self.later(move || Some(News::About(id, load(url, 8_000_000))));
+    }
+
+    fn download(&self, entry: Entry, asked: bool) {
+        self.later(move || Some(News::File { result: load(entry.file.clone(), catalogue::BIGGEST), entry, asked }));
+    }
+
+    fn not_added(&mut self, id: &str, why: &str) {
+        self.coming.remove(id);
+        self.notify("This extension can't be added", why);
+    }
+
+    /// Looks for newer releases of what came from there, once a day.
+    fn update(&mut self) {
+        if self.looked.is_some_and(|t| t.elapsed() < Duration::from_secs(60 * 60)) {
+            return;
+        }
+        self.looked = Some(Instant::now());
+        if let Some(url) = self.host.lock().unwrap().updates_url() {
+            self.later(move || load(url, 8_000_000).ok().map(News::Updates));
+        }
     }
 
     // Adding
@@ -390,9 +538,16 @@ fn pass_on(host: &mut Host, shared: &Shared) {
             let responder = shared.replies.borrow_mut().1.remove(&reply);
             if let Some(r) = responder {
                 if std::env::var_os("ADDON_LOG").is_some() {
-                    eprintln!("answer {reply}: {}", text.chars().take(300).collect::<String>());
+                    eprintln!("answer {reply}: {}", text.chars().take(900).collect::<String>());
                 }
                 r(&text);
+            }
+        } else if let Action::DevTools { tab, method, params } = action {
+            if std::env::var_os("ADDON_LOG").is_some() {
+                eprintln!("to {tab}: {method} {}", params.to_string().chars().take(200).collect::<String>());
+            }
+            if let Some(door) = shared.doors.borrow().get(&tab) {
+                door(&method, params);
             }
         } else {
             if std::env::var_os("ADDON_LOG").is_some() {
@@ -401,6 +556,15 @@ fn pass_on(host: &mut Host, shared: &Shared) {
             shared.rest.borrow_mut().push(action);
             shared.ctx.request_repaint();
         }
+    }
+}
+
+fn load(url: String, limit: u64) -> Result<Vec<u8>, String> {
+    let answer = http::load(http::Ask { url, limit, ..Default::default() })?;
+    match answer.status {
+        200 => Ok(answer.body),
+        429 => Err("Mozilla's collection is busy. Try again in a minute.".into()),
+        status => Err(format!("Mozilla's collection answered with error {status}.")),
     }
 }
 

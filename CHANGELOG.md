@@ -2,7 +2,7 @@
 
 The newest version comes first. The text of a version is also shown with its release.
 
-## 0.1.13 (28 December 2026)
+## 0.1.15 (28 December 2026)
 
 **Blood comes first**
 
@@ -12,6 +12,14 @@ The newest version comes first. The text of a version is also shown with its rel
 - Your basket and other cookies go along when a site moves to full mode for the first time.
 - Blood 0.1.10. On Android it now keeps its cookies when you close the app.
 - On Android, pages open in full mode when a screen reader is on.
+
+## 0.1.14
+
+**Extensions from Mozilla's collection**
+
+- The Extensions page finds and adds extensions from addons.mozilla.org, and keeps them up to date. A short list has the ones that we tried: uBlock Origin, Dark Reader, Privacy Badger, I still don't care about cookies, Decentraleyes and NoScript.
+- Before you add one, the question says which parts of it won't work here.
+- Extensions can see, stop and redirect what pages load (`webRequest`), so blockers made for Firefox work. This holds for fast mode, for Windows, and for most of it on Android. In full mode on Linux and macOS the system's engine doesn't allow it.
 
 ## 0.1.12 (28 December 2026)
 

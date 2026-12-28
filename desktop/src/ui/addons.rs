@@ -14,7 +14,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Panel, Rect, Response, RichText, Sense, TextureOptions, Ui,
     Vec2, WidgetInfo, Role,
 };
-use extensions::Info;
+use extensions::{catalogue, Info};
 use std::path::Path;
 
 const GUIDE: &str = "https://github.com/arun-prasad-t/blood-browser-ui/blob/HEAD/docs/extensions.md";
@@ -144,7 +144,7 @@ impl App {
             Question::Add(o) if o.updates => {
                 (format!("Update {} to {}?", o.name, o.release), o.can.clone(), o.missing.clone(), None, "Update", "Keep the old one")
             }
-            Question::Add(o) => (format!("Add {}?", o.name), o.can.clone(), o.missing.clone(), Some(()), "Add", "Cancel"),
+            Question::Add(o) => (format!("Add {}?", o.name), o.can.clone(), o.missing.clone(), Some(o.collection), "Add", "Cancel"),
             Question::Permission { name, lines, .. } => (format!("{name} asks for more"), lines.clone(), Vec::new(), None, "Allow", "Don't allow"),
         };
         let icon = match question {
@@ -174,8 +174,9 @@ impl App {
                 let text = format!("Parts of it won't work, because this browser doesn't let extensions {} yet.", missing.join(", "));
                 ui.label(RichText::new(text).font(bold(15.0)));
             }
-            if note.take().is_some() {
-                ui.label(RichText::new("We didn't make it and haven't checked it. Only add it if you trust where you got it.").size(15.0));
+            if let Some(collection) = note.take() {
+                let text = if collection { "It comes from Mozilla's collection. We didn't make it and haven't checked it. Only add it if you trust its maker." } else { "We didn't make it and haven't checked it. Only add it if you trust where you got it." };
+                ui.label(RichText::new(text).size(15.0));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -209,14 +210,16 @@ impl App {
         if others.is_empty() {
             empty(ui, "None yet. Any developer can make one, in the same format as for Firefox and Chrome.", &c);
         }
-        ui.add_space(12.0);
+        self.draw_collection(ui);
+
+        heading(ui, "From a file");
         let mut add = None;
         ui.horizontal(|ui| {
             let edit = egui::TextEdit::singleline(&mut self.addon_path).hint_text("Path of an .xpi or .zip file, or of a folder").desired_width(400.0).margin(Margin::symmetric(12, 10));
             let response = Frame::new().stroke(egui::Stroke::new(1.0, c.quiet)).corner_radius(RADIUS).show(ui, |ui| ui.add(edit)).inner;
             response.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Path of an extension"));
             let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if button(ui, "Add", true, &c).clicked() || enter {
+            if button(ui, "Add", false, &c).clicked() || enter {
                 // Copied paths often come with quotes around them.
                 add = Some(self.addon_path.trim().trim_matches(['"', '\'']).to_string()).filter(|p| !p.is_empty());
             }
@@ -234,6 +237,82 @@ impl App {
             self.addons.offer_file(file.path());
         }
         ui.add_space(24.0);
+    }
+
+    /// Mozilla's collection: the ones we tried, or what a search found.
+    fn draw_collection(&mut self, ui: &mut Ui) {
+        let c = self.colors;
+        heading(ui, "From Mozilla's collection");
+        ui.label(RichText::new("Thousands of extensions made for Firefox, straight from addons.mozilla.org. Some work here only in part. We tell you before you add one.").size(15.0).color(c.quiet));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(&mut self.addons.search.text).hint_text("Search the collection").desired_width(400.0).margin(Margin::symmetric(12, 10));
+            let response = Frame::new().stroke(egui::Stroke::new(1.0, c.quiet)).corner_radius(RADIUS).show(ui, |ui| ui.add(edit)).inner;
+            response.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Search Mozilla's collection"));
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (button(ui, "Search", true, &c).clicked() || enter) && !self.addons.search.busy {
+                self.addons.find();
+            }
+            if self.addons.search.found.is_some() && button(ui, "Back to the short list", false, &c).clicked() {
+                self.addons.search = Default::default();
+            }
+        });
+        ui.add_space(12.0);
+        let mut wanted = None;
+        match &self.addons.search.found {
+            _ if self.addons.search.busy => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Searching").size(15.0));
+                });
+            }
+            None => {
+                let limit = if cfg!(windows) { "" } else { " In full mode, blockers only do part of it." };
+                ui.label(RichText::new(format!("We tried these here, and they do their work.{limit}")).font(bold(15.0)));
+                ui.add_space(6.0);
+                for t in catalogue::TRIED {
+                    self.draw_entry(ui, t.id, t.name, "", t.does, "", &mut wanted);
+                }
+            }
+            Some(Err(e)) => empty(ui, e, &c),
+            Some(Ok(all)) if all.is_empty() => empty(ui, "Nothing found.", &c),
+            Some(Ok(all)) => {
+                for e in all {
+                    let mut more = format!("{} users", grouped(e.users));
+                    if !e.missing.is_empty() {
+                        more += ". Works in part";
+                    }
+                    self.draw_entry(ui, &e.id, &e.name, &more, &e.summary, &e.page, &mut wanted);
+                }
+            }
+        }
+        match wanted {
+            Some(Wanted::Add(id)) => self.addons.get(&id),
+            Some(Wanted::Page(url)) => self.todo.push(Do::Open { url, private: false, behind: false }),
+            None => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_entry(&self, ui: &mut Ui, id: &str, name: &str, more: &str, summary: &str, page: &str, wanted: &mut Option<Wanted>) {
+        let c = self.colors;
+        let row = row(ui, &c, 64.0);
+        let width = row.width() - 220.0;
+        let used = line(ui.painter(), pos2(row.left(), row.top() + 21.0), width, name, bold(16.0), c.text);
+        line(ui.painter(), pos2(row.left() + used + 10.0, row.top() + 21.0), width - used - 10.0, more, FontId::proportional(14.0), c.quiet);
+        line(ui.painter(), pos2(row.left(), row.top() + 44.0), width, summary, FontId::proportional(14.0), c.quiet);
+        ui.scope_builder(egui::UiBuilder::new().id_salt(id).max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
+            if self.addons.list.iter().any(|a| a.id == id) {
+                ui.label(RichText::new("Added").size(15.0).color(c.quiet));
+            } else if self.addons.coming.contains(id) {
+                ui.spinner();
+            } else if button(ui, "Add", false, &c).on_hover_text(format!("Add {name}")).clicked() {
+                *wanted = Some(Wanted::Add(id.into()));
+            }
+            if !page.is_empty() && button(ui, "About", false, &c).on_hover_text(format!("{name} at Mozilla")).clicked() {
+                *wanted = Some(Wanted::Page(page.into()));
+            }
+        });
     }
 
     fn draw_addon_row(&mut self, ui: &mut Ui, a: &Info) {
@@ -272,6 +351,24 @@ impl App {
             }
         });
     }
+}
+
+enum Wanted {
+    Add(String),
+    Page(String),
+}
+
+/// 1234567 as "1,234,567".
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }
 
 fn side_row(ui: &mut Ui, name: &str, height: f32, enabled: bool, c: &theme::Palette) -> (Rect, Response) {

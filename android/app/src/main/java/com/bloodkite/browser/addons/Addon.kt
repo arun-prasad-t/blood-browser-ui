@@ -24,6 +24,9 @@ class Addon(o: JSONObject) {
 
     /** Made by us and part of the app, so it can't be removed. */
     val ours = o.getBoolean("ours")
+
+    /** It came from Mozilla's collection. */
+    val collection = o.getBoolean("collection")
     val can = o.getJSONArray("can").strings()
 
     /** Something happens when its entry in the menu is pressed. */
@@ -46,4 +49,10 @@ class Offer(val number: Long, o: JSONObject) {
     /** What it wants and this browser doesn't have. */
     val missing = o.getJSONArray("missing").strings()
     val updates = o.getBoolean("updates")
+
+    /** Whether it wants more than the release before it. */
+    val wantsMore = o.getBoolean("wants_more")
+
+    /** It comes from Mozilla's collection. */
+    val collection = o.getBoolean("collection")
 }

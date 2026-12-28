@@ -1,8 +1,9 @@
 //! Keeps the extensions, which the code also calls add-ons, and answers what their scripts ask for.
 
 use crate::{
+    catalogue::{self, Entry},
     ours::Ours,
-    package::{self, best_icon, explain, file_in, missing, texts, Background, ContentScript, Manifest},
+    package::{self, best_icon, explain, file_in, missing, texts, Background, ContentScript, Manifest, Requests},
     pattern::{is_pattern, Patterns},
     rules::{self, Rule},
     scripts::{self, Script},
@@ -16,6 +17,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+mod web;
+pub use web::Verdict;
 
 /// Add-ons ask for their own files at addresses with this scheme, as in Firefox.
 pub const SCHEME: &str = "moz-extension";
@@ -68,6 +72,14 @@ pub enum Action {
     ScriptsChanged,
     /// What pages must not load changed, for open pages too. See [`Host::rules`].
     RulesChanged,
+    /// Send this to a tab's page behind DevTools at once: a request waits for it.
+    DevTools { tab: u64, method: String, params: Value },
+    /// The answer to [`Host::view_request`].
+    Verdict { reply: u64, verdict: Verdict },
+    /// An extension stopped something that a tab's page wanted to load.
+    Blocked { tab: u64 },
+    /// Whether any page has to ask before it loads something. See [`Host::watches`].
+    Watch { on: bool },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -98,6 +110,9 @@ pub struct Platform {
     pub send: String,
     /// What comes before an add-on's name in addresses, such as `moz-extension://`.
     pub origin: String,
+    /// What the system's own engine lets add-ons do with requests.
+    #[serde(default)]
+    pub requests: Requests,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -119,6 +134,9 @@ struct Saved {
     /// The folder a developer loads it from.
     #[serde(default)]
     source: Option<PathBuf>,
+    /// It came from Mozilla's collection, where newer releases are looked for.
+    #[serde(default)]
+    collection: bool,
     /// Rules it added by itself, and which of its rule files it uses if not the usual ones.
     #[serde(default)]
     rules: Vec<Value>,
@@ -169,6 +187,8 @@ enum Late {
     Event(Value),
     Message { from: String, sender: Value, data: Value, reply: u64 },
     Connect { from: String, port: String, name: String, sender: Value },
+    /// A network request that waits for this extension.
+    Request(u64),
 }
 
 struct Addon {
@@ -189,6 +209,8 @@ struct Addon {
     waiting: usize,
     rulesets: Vec<Ruleset>,
     session_rules: Vec<Value>,
+    /// What it wants to know about requests.
+    web: Vec<web::Listener>,
 }
 
 /// A file with rules that the manifest names.
@@ -248,6 +270,8 @@ pub struct Offer {
     /// Whether it wants more than the release before it.
     pub wants_more: bool,
     pub source: Option<PathBuf>,
+    /// It comes from Mozilla's collection.
+    pub collection: bool,
     folder: String,
     id: String,
 }
@@ -265,6 +289,8 @@ pub struct Info {
     /// Made by us. It can't be removed, only turned off.
     pub ours: bool,
     pub source: Option<PathBuf>,
+    /// It came from Mozilla's collection.
+    pub collection: bool,
     pub can: Vec<String>,
     pub missing: Vec<String>,
     /// Has a button, and what it looks like for the current tab.
@@ -301,6 +327,11 @@ pub struct Host {
     tabs: Vec<Tab>,
     actions: Vec<Action>,
     next: u64,
+    /// Requests that wait for extensions.
+    held: HashMap<u64, web::Held>,
+    /// Pages behind DevTools, by tab.
+    nets: HashMap<u64, web::Net>,
+    watching: bool,
 }
 
 type Answer = Result<Now, String>;
@@ -336,6 +367,9 @@ impl Host {
             tabs: Vec::new(),
             actions: Vec::new(),
             next: 0,
+            held: HashMap::new(),
+            nets: HashMap::new(),
+            watching: false,
         };
         for s in saved {
             // One whose files are gone is left out, so that the others still work.
@@ -347,6 +381,7 @@ impl Host {
         for i in 0..host.addons.len() {
             host.wake_at_start(i);
         }
+        host.watch();
         Ok(host)
     }
 
@@ -378,6 +413,7 @@ impl Host {
             waiting: 0,
             rulesets,
             session_rules: Vec::new(),
+            web: Vec::new(),
             manifest,
             saved,
         })
@@ -462,22 +498,32 @@ impl Host {
 
     /// Unpacks an add-on and says what it wants. Nothing runs before [`Host::accept`].
     pub fn offer(&mut self, bytes: &[u8]) -> Result<Offer, String> {
-        self.offer_from(None, |to| package::unpack(bytes, to))
+        self.offer_from(None, None, |to| package::unpack(bytes, to))
+    }
+
+    /// The same for a file from Mozilla's collection.
+    pub fn offer_entry(&mut self, entry: &Entry, bytes: &[u8]) -> Result<Offer, String> {
+        catalogue::check(&entry.hash, bytes)?;
+        self.offer_from(None, Some(&entry.id), |to| package::unpack(bytes, to))
     }
 
     /// The same for a folder that a developer works in.
     pub fn offer_folder(&mut self, folder: &Path) -> Result<Offer, String> {
-        self.offer_from(Some(folder.into()), |to| package::copy(folder, to))
+        self.offer_from(Some(folder.into()), None, |to| package::copy(folder, to))
     }
 
-    fn offer_from(&mut self, source: Option<PathBuf>, unpack: impl FnOnce(&Path) -> Result<(), String>) -> Result<Offer, String> {
+    fn offer_from(&mut self, source: Option<PathBuf>, from: Option<&str>, unpack: impl FnOnce(&Path) -> Result<(), String>) -> Result<Offer, String> {
         let folder = format!("files-{}", uuid());
         let root = self.dir.join(&folder);
         let manifest = unpack(&root).and_then(|()| Manifest::read(&root, &self.platform.language)).inspect_err(|_| {
             let _ = fs::remove_dir_all(&root);
         })?;
         // One without an id of its own is only ever the same as itself.
-        let id = manifest.id.clone().unwrap_or_else(|| format!("{}@local", manifest.name));
+        let id = manifest.id.clone().or(from.map(String::from)).unwrap_or_else(|| format!("{}@local", manifest.name));
+        if from.is_some_and(|f| f != id) {
+            let _ = fs::remove_dir_all(&root);
+            return Err("The file holds another extension than the one you chose.".into());
+        }
         let old = self.addons.iter().find(|a| a.saved.id == id);
         if old.is_some_and(|a| a.saved.ours) {
             let _ = fs::remove_dir_all(&root);
@@ -494,14 +540,51 @@ impl Host {
             release: manifest.release.clone(),
             description: manifest.description.clone(),
             can,
-            missing: missing(&manifest),
+            missing: missing(&manifest, self.platform.requests),
             icon: manifest.icon(64).and_then(|i| file_in(&root, &i)),
             updates: old.is_some(),
             wants_more,
             source,
+            collection: from.is_some(),
             folder,
             id,
         })
+    }
+
+    // Mozilla's collection. The app loads the addresses that come from here.
+
+    /// Where to look for `text`, or for the most used ones if it is empty.
+    pub fn search_url(&self, text: &str) -> String {
+        catalogue::search(text, &self.platform.os)
+    }
+
+    /// Where to learn about a single one.
+    pub fn entry_url(&self, id: &str) -> String {
+        catalogue::by_id([id])
+    }
+
+    pub fn entries(&self, answer: &[u8]) -> Result<Vec<Entry>, String> {
+        catalogue::read(answer, self.platform.requests)
+    }
+
+    /// Where to look for newer releases, at most once a day and only if something came from there.
+    pub fn updates_url(&mut self) -> Option<String> {
+        let ids: Vec<_> = self.addons.iter().filter(|a| a.saved.collection && a.saved.enabled).map(|a| a.saved.id.as_str()).collect();
+        let mark = self.dir.join("looked-for-updates");
+        let last = fs::metadata(&mark).and_then(|m| m.modified()).ok();
+        // A clock that was set back must not stop this for good.
+        if ids.is_empty() || last.is_some_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(24 * 60 * 60))) {
+            return None;
+        }
+        fs::write(mark, "").ok()?;
+        Some(catalogue::by_id(ids))
+    }
+
+    /// The ones in the answer that are another release than what is here.
+    pub fn updates(&self, answer: &[u8]) -> Vec<Entry> {
+        let mut found = self.entries(answer).unwrap_or_default();
+        found.retain(|e| self.addons.iter().any(|a| a.saved.collection && a.saved.id == e.id && a.manifest.release != e.release));
+        found
     }
 
     pub fn refuse(&mut self, offer: &Offer) {
@@ -520,6 +603,7 @@ impl Host {
             },
         };
         saved.source = offer.source;
+        saved.collection = offer.collection;
         saved.folder = offer.folder;
         let enabled = saved.enabled;
         let mut addon = self.load(saved)?;
@@ -579,6 +663,7 @@ impl Host {
 
     fn changed(&mut self) {
         self.actions.extend([Action::ScriptsChanged, Action::RulesChanged]);
+        self.watch();
     }
 
     /// Ends everything of an add-on that runs.
@@ -628,8 +713,9 @@ impl Host {
             private: a.saved.private,
             ours: a.saved.ours,
             source: a.saved.source.clone(),
+            collection: a.saved.collection,
             can: explain(m.permissions.iter().chain(&m.hosts).chain(&script_hosts(m)).chain(&a.saved.granted)),
-            missing: missing(m),
+            missing: missing(m, self.platform.requests),
             button: m.action.is_some(),
             button_enabled: !here.is_some_and(|b| b.disabled) && !a.button.disabled,
             title: title.or_else(|| m.action.as_ref()?["default_title"].as_str().map(String::from)).unwrap_or_else(|| m.name.clone()),
@@ -874,6 +960,8 @@ impl Host {
             }
         }
         self.addons[i].waiting = 0;
+        self.addons[i].web.clear();
+        self.forget_requests(&uuid);
     }
 
     fn page_ready(&mut self, i: usize) {
@@ -884,8 +972,10 @@ impl Host {
                 Late::Event(e) => self.push_where(&e, |end| end.addon == uuid && end.kind == Kind::Background),
                 Late::Message { from, sender, data, reply } => self.send_message(&uuid, &from, sender, data, reply, None),
                 Late::Connect { from, port, name, sender } => self.open_port(&uuid, &from, port, name, sender, None),
+                Late::Request(id) => self.late_request(i, id),
             }
         }
+        self.watch();
     }
 
     /// The background page's process ended by itself.
@@ -901,6 +991,9 @@ impl Host {
         let now = millis();
         let mut next: Option<Duration> = None;
         let mut sooner = |d: Duration| next = Some(next.map_or(d, |n| n.min(d)));
+        if let Some(d) = self.tick_requests() {
+            sooner(d);
+        }
         for i in 0..self.addons.len() {
             let mut fired = Vec::new();
             let a = &mut self.addons[i];
@@ -924,7 +1017,8 @@ impl Host {
             match &a.page {
                 Page::Starting(since, _) if since.elapsed() > START_LIMIT => self.page_ready(i),
                 Page::Starting(since, _) => sooner(START_LIMIT.saturating_sub(since.elapsed())),
-                Page::On(used) if !a.manifest.persistent => {
+                // One that watches requests would be started again by the next.
+                Page::On(used) if !a.manifest.persistent && a.web.is_empty() => {
                     let uuid = &a.saved.uuid;
                     let mine = |k: &String| self.ends.get(k).is_some_and(|e| e.kind == Kind::Background && &e.addon == uuid);
                     let busy = a.waiting > 0
@@ -943,6 +1037,16 @@ impl Host {
     }
 
     // Messages from scripts
+
+    /// [`Host::message`] from a frame whose number is known. See [`Host::frame_of`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn message_in(&mut self, uuid: &str, kind: Kind, tab: Option<u64>, frame: Option<u64>, text: &str, reply: u64) {
+        self.message(uuid, kind, tab, text, reply);
+        let end = frame.filter(|_| text.contains("\"hello\"")).and_then(|_| serde_json::from_str::<Value>(text).ok());
+        if let Some(e) = end.and_then(|v| self.ends.get_mut(v["e"].as_str()?)) {
+            e.frame = frame.expect("checked");
+        }
+    }
 
     /// A script sent `text`. `tab` is where it runs, for a content script or a page in a tab.
     pub fn message(&mut self, uuid: &str, kind: Kind, tab: Option<u64>, text: &str, reply: u64) {
@@ -1127,6 +1231,7 @@ impl Host {
         let gone: Vec<_> = old.iter().filter(|o| !self.tabs.iter().any(|t| t.id == o.id)).map(|t| (t.id, t.private)).collect();
         for (id, _) in &gone {
             self.tab_gone(*id);
+            self.devtools_gone(*id);
         }
         for a in &mut self.addons {
             a.active_tabs.retain(|id, origin| self.tabs.iter().any(|t| t.id == *id && origin_of(&t.url) == *origin));
@@ -1606,14 +1711,14 @@ impl Host {
                 if main {
                     // The page's own world has no way back to the app.
                     let script = scripts::as_block(&code);
-                    self.actions.push(Action::Run { tab: t.id, addon: uuid, world: None, script });
+                    self.run_in(&uuid, t.id, &details, None, &script)?;
                     return Ok(json!([{ "frameId": 0, "result": null }]).into());
                 }
                 let config = self.config(a, Kind::Content, t.private);
                 let id = self.number();
                 let script = scripts::execute(&config, &self.platform.send, id, &code);
+                self.run_in(&uuid, t.id, &details, Some(scripts::world_of(&uuid)), &script)?;
                 self.jobs.insert(id, Job::Execute { reply, plain });
-                self.actions.push(Action::Run { tab: t.id, addon: uuid.clone(), world: Some(scripts::world_of(&uuid)), script });
                 return Ok(Now::Later);
             }
             "tabs.insertCSS" | "scripting.insertCSS" | "tabs.removeCSS" | "scripting.removeCSS" => {
@@ -1628,7 +1733,7 @@ impl Host {
                 let css = details["code"].as_str().or(details["css"].as_str()).map_or_else(|| scripts::styles(&files, &a.root), String::from);
                 let code = if method.ends_with("insertCSS") { scripts::add_style(&css) } else { scripts::remove_style(&css) };
                 let script = scripts::execute(&self.config(a, Kind::Content, t.private), &self.platform.send, 0, &code);
-                self.actions.push(Action::Run { tab: t.id, addon: uuid.clone(), world: Some(scripts::world_of(&uuid)), script });
+                self.run_in(&uuid, t.id, &details, Some(scripts::world_of(&uuid)), &script)?;
             }
             "scripting.registerContentScripts" | "scripting.updateContentScripts" => {
                 for s in arg(0).as_array().into_iter().flatten() {
@@ -1683,8 +1788,12 @@ impl Host {
 
             "webNavigation.getFrame" | "webNavigation.getAllFrames" => {
                 let t = find_tab(&arg(0)["tabId"])?;
-                let one = json!({ "tabId": t.id, "frameId": 0, "parentFrameId": -1, "url": t.url, "errorOccurred": false });
-                return Ok(if method.ends_with("getFrame") { one } else { json!([one]) }.into());
+                let mut all = self.frames(&t);
+                if method.ends_with("getFrame") {
+                    all.retain(|f| f["frameId"].as_u64() == Some(arg(0)["frameId"].as_u64().unwrap_or(0)));
+                    return Ok(all.pop().unwrap_or(Value::Null).into());
+                }
+                return Ok(Value::Array(all).into());
             }
 
             "permissions.contains" | "permissions.request" | "permissions.remove" => {
@@ -1799,6 +1908,9 @@ impl Host {
             _ => {
                 if let Some(what) = method.strip_prefix("declarativeNetRequest.") {
                     return self.net_request(i, what, &arg(0));
+                }
+                if let Some(what) = method.strip_prefix("webRequest.") {
+                    return self.web_request(i, end, what, &args);
                 }
                 if let Some(what) = method.strip_prefix("action.") {
                     return self.button(i, what, arg(0)).map(Now::Value);
@@ -2290,5 +2402,127 @@ mod tests {
         host.enable(&info.uuid, false);
         assert!(host.rules().is_empty());
         fs::remove_dir_all(place).unwrap();
+    }
+
+    /// An extension that watches requests, with one listener for each `(event, blocking)`.
+    fn watcher(name: &str, listeners: &[(&str, bool)]) -> (Rig, String) {
+        let mut host = Host::open(dir(name), platform()).unwrap();
+        let manifest = r#"{"manifest_version": 2, "name": "W", "version": "1", "permissions": ["webRequest", "webRequestBlocking", "*://*.site.test/*", "*://*.ads.test/*"],
+            "background": {"scripts": ["b.js"]}, "web_accessible_resources": ["/empty.js"]}"#;
+        let offer = host.offer(&package::pack(&[("manifest.json", manifest), ("b.js", ""), ("empty.js", "0")])).unwrap();
+        host.accept(offer).unwrap();
+        let u = host.list()[0].uuid.clone();
+        let mut r = Rig { host, replies: HashMap::new(), others: Vec::new(), next: 0 };
+        r.call(&u, Kind::Background, None, "bg", "hello", json!(["moz-extension://x/_background.html", true]));
+        for (n, (event, blocks)) in listeners.iter().enumerate() {
+            let extra = if *blocks { json!(["blocking", "requestHeaders", "responseHeaders", "requestBody"]) } else { json!([]) };
+            r.call(&u, Kind::Background, None, "bg", "webRequest.listen", json!([event, n, { "urls": ["<all_urls>"] }, extra]));
+        }
+        r.call(&u, Kind::Background, None, "bg", "ready", json!([]));
+        // The first takes what waits already, the second stays open.
+        r.request(&u);
+        r.request(&u);
+        (r, u)
+    }
+
+    impl Rig {
+        /// The newest request that the background page was told of.
+        fn request(&mut self, u: &str) -> Value {
+            let told = self.replies.drain().filter_map(|(n, v)| Some((n, v["v"].as_array()?.iter().rfind(|p| p["k"] == "request")?.clone())));
+            let last = told.max_by_key(|(n, _)| *n).map_or(Value::Null, |(_, v)| v);
+            self.call(u, Kind::Background, None, "bg", "poll", json!([]));
+            last
+        }
+
+        fn devtools(&mut self, method: &str, p: Value) {
+            self.host.devtools(3, method, &p);
+            self.collect();
+        }
+
+        fn sent(&mut self) -> Vec<(String, Value)> {
+            std::mem::take(&mut self.others).into_iter().filter_map(|a| if let Action::DevTools { method, params, .. } = a { Some((method, params)) } else { None }).collect()
+        }
+    }
+
+    fn paused(id: &str, net: &str, url: &str, kind: &str) -> Value {
+        json!({ "requestId": id, "networkId": net, "frameId": "F", "resourceType": kind, "request": { "url": url, "method": "GET", "headers": { "Accept": "*/*", "User-Agent": "x" } } })
+    }
+
+    #[test]
+    fn requests_wait_for_extensions() {
+        let (mut r, u) = watcher("web", &[("onBeforeRequest", true), ("onBeforeSendHeaders", true), ("onHeadersReceived", true), ("onCompleted", false)]);
+        let start = r.host.devtools_open(3, false);
+        assert_eq!((start[0].0.as_str(), start[0].1["patterns"].as_array().unwrap().len()), ("Fetch.enable", 2));
+        r.devtools("Page.frameNavigated", json!({ "frame": { "id": "F", "url": "https://site.test/" } }));
+        let ask = |r: &mut Rig| r.request(&u);
+
+        r.devtools("Fetch.requestPaused", paused("1", "n1", "https://x.ads.test/a.js", "Script"));
+        let first = ask(&mut r);
+        assert_eq!((&first["details"]["type"], &first["details"]["documentUrl"], &first["details"]["thirdParty"]), (&json!("script"), &json!("https://site.test/"), &json!(true)));
+        assert!(r.sent().is_empty());
+        r.call(&u, Kind::Background, None, "bg", "webRequest.answer", json!([first["ask"], [{ "cancel": true }]]));
+        assert_eq!(r.sent(), [("Fetch.failRequest".to_string(), json!({ "requestId": "1", "errorReason": "BlockedByClient" }))]);
+
+        // A file of the extension takes the place of what was asked for.
+        r.devtools("Fetch.requestPaused", paused("2", "n2", "https://ads.test/b.js", "Script"));
+        let q = ask(&mut r);
+        r.call(&u, Kind::Background, None, "bg", "webRequest.answer", json!([q["ask"], [{ "redirectUrl": format!("moz-extension://{u}/empty.js?x") }]]));
+        let sent = r.sent().pop().unwrap();
+        assert_eq!((sent.0.as_str(), &sent.1["body"], &sent.1["responseCode"]), ("Fetch.fulfillRequest", &json!("MA=="), &json!(200)));
+
+        // Headers change in both directions.
+        r.devtools("Fetch.requestPaused", paused("3", "n3", "https://site.test/c", "XHR"));
+        let q = ask(&mut r);
+        r.call(&u, Kind::Background, None, "bg", "webRequest.answer", json!([q["ask"], []]));
+        let q = ask(&mut r);
+        assert_eq!((&q["name"], &q["details"]["requestHeaders"][0]["name"]), (&json!("onBeforeSendHeaders"), &json!("Accept")));
+        r.call(&u, Kind::Background, None, "bg", "webRequest.answer", json!([q["ask"], [{ "requestHeaders": [{ "name": "accept", "value": "*/*" }, { "name": "DNT", "value": "1" }] }]]));
+        assert_eq!(r.sent(), [("Fetch.continueRequest".to_string(), json!({ "requestId": "3", "headers": [{ "name": "Accept", "value": "*/*" }, { "name": "DNT", "value": "1" }] }))]);
+        let mut back = paused("4", "n3", "https://site.test/c", "XHR");
+        back["responseStatusCode"] = 200.into();
+        back["responseHeaders"] = json!([{ "name": "Set-Cookie", "value": "a" }, { "name": "Set-Cookie", "value": "b" }]);
+        r.devtools("Fetch.requestPaused", back);
+        let q = ask(&mut r);
+        r.call(&u, Kind::Background, None, "bg", "webRequest.answer", json!([q["ask"], [{ "responseHeaders": [{ "name": "set-cookie", "value": "b" }] }]]));
+        assert_eq!(r.sent(), [("Fetch.continueResponse".to_string(), json!({ "requestId": "4", "responseCode": 200, "responseHeaders": [{ "name": "Set-Cookie", "value": "b" }] }))]);
+        r.devtools("Network.loadingFinished", json!({ "requestId": "n3" }));
+        assert_eq!((&ask(&mut r)["name"], r.sent().len()), (&json!("onCompleted"), 0));
+
+        // Sites it has no right to are none of its business.
+        r.devtools("Fetch.requestPaused", paused("5", "n5", "https://other.test/", "Image"));
+        assert_eq!(r.sent().len(), 1);
+
+        // If it breaks, it starts again and gets another chance.
+        r.devtools("Fetch.requestPaused", paused("6", "n6", "https://site.test/d", "Image"));
+        r.others.clear();
+        r.host.background_gone(&u);
+        r.collect();
+        assert!(r.others.iter().any(|a| matches!(a, Action::StartBackground { .. })));
+        assert!(r.sent().is_empty());
+        // Nothing waits for one that is off.
+        r.host.enable(&u, false);
+        r.collect();
+        assert_eq!(r.sent().iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["Fetch.continueRequest", "Fetch.disable"]);
+    }
+
+    #[test]
+    fn engines_that_only_ask_first_get_a_verdict() {
+        let (mut r, u) = watcher("view", &[("onBeforeRequest", true)]);
+        let mut verdict = |url: &str, says: Value| {
+            r.next += 1;
+            let reply = r.next;
+            r.host.view_request(3, false, "https://site.test/", url, "GET", Vec::new(), false, reply);
+            r.collect();
+            let id = r.host.held.keys().next().copied();
+            if let Some(id) = id {
+                r.call(&u, Kind::Background, None, "bg", "webRequest.answer", json!([id, [says]]));
+            }
+            r.others.drain(..).find_map(|a| if let Action::Verdict { verdict, .. } = a { Some(verdict) } else { None }).unwrap()
+        };
+        assert_eq!(verdict("https://site.test/a.png", json!({})), Verdict::Go { headers: None });
+        assert_eq!(verdict("https://ads.test/a.png", json!({ "cancel": true })), Verdict::Cancel);
+        assert_eq!(verdict("https://ads.test/?utm=1", json!({ "redirectUrl": "https://ads.test/" })), Verdict::Redirect { url: "https://ads.test/".into() });
+        assert_eq!(verdict("https://ads.test/x", json!({ "redirectUrl": "data:text/plain,a%20b" })), Verdict::Instead { mime: "text/plain".into(), body: "YSBi".into() });
+        assert_eq!(verdict("https://other.test/x", json!({ "cancel": true })), Verdict::Go { headers: None });
     }
 }

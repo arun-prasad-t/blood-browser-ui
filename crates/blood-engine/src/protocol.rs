@@ -40,6 +40,8 @@ pub struct Setup {
     pub bindings: Vec<(String, String)>,
     /// Scripts for every frame, with the isolated world they run in, or `None` for the page's own.
     pub scripts: Vec<(Option<String>, String)>,
+    /// DevTools commands that are sent before anything loads.
+    pub commands: Vec<(String, Value)>,
 }
 
 /// Runs scripts in pages from anywhere, for as long as the program lives.
@@ -52,6 +54,14 @@ impl Remote {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.page_send(page, "Runtime.evaluate", json!({ "expression": script, "contextId": context }), None);
         s.capture(page);
+    }
+}
+
+impl Remote {
+    /// Sends any DevTools command to a page. What the page says back about its frames, contexts and
+    /// held requests arrives as [`Event::DevTools`].
+    pub fn command(&self, page: PageId, method: &str, params: Value) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).page_send(page, method, params, None);
     }
 }
 
@@ -89,7 +99,7 @@ struct Page {
     worlds: HashMap<String, i64>,
     main_frame: String,
     /// Sent once the page is attached.
-    waiting: Vec<(&'static str, Value, Option<Pending>)>,
+    waiting: Vec<(String, Value, Option<Pending>)>,
     visible: bool,
     /// When a picture was asked for that hasn't come.
     capturing: Option<Instant>,
@@ -99,6 +109,8 @@ struct Page {
     active: Option<Instant>,
     /// A dialog is open, which stops the page.
     dialog: bool,
+    /// The page holds its requests, so the app needs to hear how they end.
+    holds: bool,
     /// Something changed since that picture was asked for.
     stale: bool,
     wheel: Option<(f64, f64, f64, f64)>,
@@ -168,12 +180,12 @@ impl Engine {
 
     /// Opens a page that starts visible. Private pages share one store, which is dropped with the last of them.
     pub fn open(&self, setup: Setup) -> PageId {
-        let Setup { url, private, size: (width, height, scale), blocked, bindings, scripts } = setup;
+        let Setup { url, private, size: (width, height, scale), blocked, bindings, scripts, commands } = setup;
         let mut s = self.lock();
         s.next_page += 1;
         let id = s.next_page;
         let mut page = Page { private, visible: true, ..Page::default() };
-        page.waiting = vec![
+        page.waiting = [
             ("Page.enable", json!({}), None),
             ("Runtime.enable", json!({}), None),
             ("Network.enable", json!({}), None),
@@ -184,19 +196,23 @@ impl Engine {
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": GRAPHICS_SCRIPT }), None),
             ("Network.setBlockedURLs", json!({ "urls": blocked }), None),
             ("Emulation.setDeviceMetricsOverride", metrics(width, height, scale), None),
-        ];
+        ]
+        .map(|(method, params, pending)| (method.to_string(), params, pending))
+        .into();
         for (name, world) in bindings {
-            page.waiting.push(("Runtime.addBinding", json!({ "name": name, "executionContextName": world }), None));
+            page.waiting.push(("Runtime.addBinding".into(), json!({ "name": name, "executionContextName": world }), None));
         }
         for (world, source) in scripts {
             let mut params = json!({ "source": source });
             if let Some(world) = world {
                 params["worldName"] = world.into();
             }
-            page.waiting.push(("Page.addScriptToEvaluateOnNewDocument", params, None));
+            page.waiting.push(("Page.addScriptToEvaluateOnNewDocument".into(), params, None));
         }
-        page.waiting.push(("Page.navigate", json!({ "url": url }), Some(Pending::Navigate(id, url.clone()))));
-        page.waiting.push(("Page.startScreencast", json!({ "format": "png" }), None));
+        page.holds = commands.iter().any(|(method, _)| method == "Fetch.enable");
+        page.waiting.extend(commands.into_iter().map(|(method, params)| (method, params, None)));
+        page.waiting.push(("Page.navigate".into(), json!({ "url": url }), Some(Pending::Navigate(id, url.clone()))));
+        page.waiting.push(("Page.startScreencast".into(), json!({ "format": "png" }), None));
         page.url = url;
         s.pages.insert(id, page);
         if !private {
@@ -512,10 +528,15 @@ impl Shared {
         }
     }
 
-    fn page_send(&mut self, id: PageId, method: &'static str, params: Value, pending: Option<Pending>) {
+    fn page_send(&mut self, id: PageId, method: &str, params: Value, pending: Option<Pending>) {
         let Some(page) = self.pages.get_mut(&id) else { return };
+        match method {
+            "Fetch.enable" => page.holds = true,
+            "Fetch.disable" => page.holds = false,
+            _ => {}
+        }
         if page.session.is_empty() {
-            page.waiting.push((method, params, pending));
+            page.waiting.push((method.into(), params, pending));
         } else {
             let session = page.session.clone();
             self.send(method, params, Some(&session), pending);
@@ -627,7 +648,7 @@ impl Shared {
                 }
                 page.session = session;
                 for (method, params, pending) in std::mem::take(&mut page.waiting) {
-                    self.page_send(id, method, params, pending);
+                    self.page_send(id, &method, params, pending);
                 }
                 self.emit(Event::Opened { page: id });
                 self.capture(id);
@@ -712,6 +733,16 @@ impl Shared {
         let page = self.pages.get_mut(&id)?;
         if matches!(method, "Page.frameStartedLoading" | "Page.frameNavigated" | "Page.frameStoppedLoading") {
             page.active = Some(Instant::now());
+        }
+        let told = match method {
+            "Page.frameAttached" | "Page.frameNavigated" | "Page.frameDetached" => true,
+            "Runtime.executionContextCreated" | "Runtime.executionContextDestroyed" | "Runtime.executionContextsCleared" => true,
+            "Fetch.requestPaused" | "Network.requestServedFromCache" | "Network.responseReceived" | "Network.loadingFinished" | "Network.loadingFailed" => page.holds,
+            _ => false,
+        };
+        if told {
+            let _ = self.events.send(Event::DevTools { page: id, method: method.into(), params: params.clone() });
+            (self.wake)();
         }
         match method {
             "Page.frameStartedLoading" if params["frameId"] == *page.main_frame => self.emit(Event::Loading { page: id, on: true }),

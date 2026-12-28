@@ -40,6 +40,7 @@ All versions, with checksums, are on the [releases page](https://github.com/arun
 - **Uses little memory.** Tabs you haven't used for a while go to sleep, and the browser shows how much memory it uses.
 - **Blocks ads and trackers** from the start, with an extension of our own.
 - **Runs extensions** in both modes, in the format of Firefox and Chrome. Dark pages, no cookie notices, clean links and video speed come with it, switched off. [Not every extension works yet](docs/extensions.md#what-works).
+- **Finds more extensions** in Mozilla's collection, with a short list that we tried here. Bloodkite isn't made or endorsed by Mozilla.
 - **Reader view** shows only the article, and on Android reads it aloud.
 - **Private tabs** forget their history and cookies when you close the last one.
 - **On Android:** video on the whole screen, media controls in the notifications, https only, closed tabs you can bring back, desktop sites and saving pages as PDF.
@@ -52,6 +53,7 @@ All versions, with checksums, are on the [releases page](https://github.com/arun
 - A site that asked for a password opens in full mode from then on. Settings lists these sites.
 - The two modes keep separate cookies. Those from fast mode go along the first time a site moves to full mode.
 - On Android, extensions need a recent Android System WebView to change pages. With an older one they can only block.
+- Blockers that watch each request, such as uBlock Origin, work fully in fast mode and on Windows, nearly fully on Android, and only in part in full mode on Linux and macOS.
 
 ## Build it yourself
 

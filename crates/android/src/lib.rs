@@ -1,7 +1,7 @@
 //! Extensions for the Android app, which is written in Kotlin. Calls and answers are JSON, so that
 //! few functions have to cross the border.
 
-use extensions::{devtools, Filter, Host, Kind, Offer, Platform, Resource, OURS};
+use extensions::{catalogue, devtools, Filter, Host, Kind, Offer, Platform, Requests, Resource, OURS};
 use serde_json::{from_value, json, Value};
 use std::{
     collections::HashMap,
@@ -45,6 +45,7 @@ impl Bridge {
     pub fn open(folder: &str, platform: &str, block_ads: bool) -> Result<Self, String> {
         let mut platform: Platform = serde_json::from_str(platform).map_err(|e| e.to_string())?;
         platform.send = devtools::send_or(SEND);
+        platform.requests = Requests::NoHeaders;
         let mut host = Host::open(folder, platform).map_err(|e| e.to_string())?;
         host.provide(OURS, |o| o.on && (o.id() != AD_BLOCKER || block_ads)).map_err(|e| e.to_string())?;
         let bridge = Self { host: Mutex::new(Inner { host, offers: HashMap::new(), last: 0 }), filters: RwLock::default() };
@@ -95,6 +96,7 @@ impl Inner {
         let on = |name: &str| a[name].as_bool().unwrap_or(false);
         let reply = a["reply"].as_u64().unwrap_or(0);
         let addon = text("addon");
+        let tab = a["tab"].as_u64().unwrap_or(0);
         let host = &mut self.host;
         // How the answer to something that failed looks on this side.
         let result = || if a["error"].is_null() { Ok(a["value"].clone()) } else { Err(text("error").to_string()) };
@@ -105,12 +107,19 @@ impl Inner {
             "remove" => host.remove(addon),
             "offer" => {
                 let bytes = std::fs::read(text("path")).map_err(|e| e.to_string())?;
-                let offer = host.offer(&bytes)?;
+                let offer = if a["entry"].is_null() { host.offer(&bytes)? } else { host.offer_entry(&from_value(a["entry"].clone()).map_err(|e| e.to_string())?, &bytes)? };
                 self.last += 1;
                 let value = json!({ "number": self.last, "offer": offer });
                 self.offers.insert(self.last, offer);
                 return Ok(value);
             }
+            // Mozilla's collection. The app loads what these addresses hold.
+            "tried" => return Ok(json!(catalogue::TRIED)),
+            "searchUrl" => return Ok(json!(host.search_url(text("text")))),
+            "entryUrl" => return Ok(json!(host.entry_url(text("id")))),
+            "entries" => return Ok(json!(host.entries(text("text").as_bytes())?)),
+            "updatesUrl" => return Ok(json!(host.updates_url())),
+            "updates" => return Ok(json!(host.updates(text("text").as_bytes()))),
             "decide" => {
                 let offer = self.offers.remove(&a["number"].as_u64().unwrap_or(0)).ok_or("This offer is over")?;
                 if on("yes") { host.accept(offer)? } else { host.refuse(&offer) }
@@ -120,10 +129,23 @@ impl Inner {
             "patterns" => return Ok(json!(devtools::blocked(&host.rules(), on("private"), text("page")))),
             "message" => {
                 let kind = kind_of(text("kind")).ok_or("Unknown sender")?;
-                host.message(addon, kind, a["tab"].as_u64(), text("text"), reply);
+                let tab = a["tab"].as_u64();
+                let frame = tab.and_then(|t| host.frame_of(t, a["context"].as_i64()?));
+                host.message_in(addon, kind, tab, frame, text("text"), reply);
             }
             "tabs" => host.set_tabs(from_value(a["tabs"].clone()).map_err(|e| e.to_string())?),
-            "tabGone" => host.tab_gone(a["tab"].as_u64().unwrap_or(0)),
+            "tabGone" => {
+                host.tab_gone(tab);
+                host.devtools_gone(tab);
+            }
+            // Pages in the Blood engine: commands to send before anything loads, and then what the engine says.
+            "devtoolsOpen" => return Ok(json!(host.devtools_open(tab, on("private")))),
+            "devtools" => host.devtools(tab, text("method"), &a["params"]),
+            // Pages in Android's own engine ask before they load something.
+            "request" => {
+                let headers = from_value(a["headers"].clone()).unwrap_or_default();
+                host.view_request(tab, on("private"), text("page"), text("url"), text("method"), headers, on("main"), reply);
+            }
             "popupGone" => host.popup_gone(addon),
             "backgroundGone" => host.background_gone(addon),
             "press" => host.press(addon),
@@ -175,6 +197,16 @@ mod tests {
         let said = ask(&b, "message", json!({ "addon": ads, "kind": "popup", "text": text, "reply": 3 }));
         assert!(said["actions"].as_array().unwrap().iter().any(|a| a["do"] == "reply" && a["reply"] == 3 && a["text"] == "{\"v\":null}"), "{said}");
         assert!(!b.blocks("https://doubleclick.net/ad.js", "news.test", false) && b.blocks("https://doubleclick.net/ad.js", "other.test", false));
+
+        // Nobody looks at requests, so pages in both engines go on by themselves.
+        assert_eq!(ask(&b, "devtoolsOpen", json!({ "tab": 7, "private": false }))["v"], json!([]));
+        let said = ask(&b, "request", json!({ "tab": 7, "page": "https://news.test/", "url": "https://news.test/a", "method": "GET", "headers": [["Accept", "*/*"]], "main": false, "reply": 4 }));
+        assert_eq!(said["actions"], json!([{ "do": "verdict", "reply": 4, "verdict": { "is": "go", "headers": null } }]));
+
+        // Mozilla's collection.
+        assert!(ask(&b, "tried", json!({}))["v"][0]["does"].is_string() && ask(&b, "updatesUrl", json!({}))["v"].is_null());
+        assert!(ask(&b, "searchUrl", json!({ "text": "dark" }))["v"].as_str().unwrap().contains("app=android"));
+        assert_eq!(ask(&b, "entries", json!({ "text": "{\"results\":[]}" }))["v"], json!([]));
 
         ask(&b, "enable", json!({ "addon": ads, "on": false }));
         assert!(!b.blocks("https://doubleclick.net/ad.js", "other.test", false));

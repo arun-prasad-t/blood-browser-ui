@@ -188,7 +188,7 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
     if !setup.cookies.is_empty() {
         carry(&view, setup.url, setup.cookies);
     }
-    setup.addons.plan(tab, setup.own, private).start(&view, setup.url);
+    setup.addons.plan(&view, tab, setup.own, private).start(&view, setup.url);
     Ok(view)
 }
 

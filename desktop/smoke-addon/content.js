@@ -1,13 +1,20 @@
 (async () => {
+  const load = async (path) => {
+    try {
+      const answer = await fetch(path);
+      return (await answer.text()).slice(0, 6).trim() + (answer.headers.get('X-Back') ?? '');
+    } catch { return 'stopped'; }
+  };
   if (window.top !== window) {
-    // The background page passes it on to the top frame.
-    browser.runtime.sendMessage({ ask: 'frame' });
+    // The background page passes it on to the top frame, which is of another site.
+    await browser.runtime.sendMessage({ ask: 'ready' });
+    browser.runtime.sendMessage({ ask: 'frame', saw: await load('/web-stop') });
     return;
   }
   let heard;
   const frame = new Promise((done) => { heard = done; });
   browser.runtime.onMessage.addListener((message, _, respond) => {
-    if (message === 'frame') return heard(message);
+    if (message.frame) return heard(message.frame);
     setTimeout(respond, 10, message + '!');
     return true;
   });
@@ -19,5 +26,5 @@
   const color = getComputedStyle(document.body).color;
   // The page wrote down what it can see of us.
   const seen = document.body.dataset.sees;
-  document.title = ['Add-on works', name, reason, result, data, back, await count, await frame, color, seen, typeof fromPage].join(' ');
+  document.title = ['Add-on works', name, reason, result, data, back, await count, await frame, color, seen, typeof fromPage, await load('/web-stop'), await load('/web-other'), await load('/web-file'), await load('/web-head')].join(' ');
 })().catch((e) => { document.title = 'Add-on failed: ' + e.message; });

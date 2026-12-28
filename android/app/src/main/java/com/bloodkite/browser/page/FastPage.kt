@@ -110,6 +110,7 @@ class FastPage(
                     send("Runtime.addBinding", "name" to NEEDS, "executionContextName" to WORLD)
                     send("Page.addScriptToEvaluateOnNewDocument", "source" to script("needs.js"), "worldName" to WORLD)
                     send("Page.addScriptToEvaluateOnNewDocument", "source" to script("graphics.js"))
+                    addons.openFast(tab, private, ::command)
                     renewAddons()
                     waitingUrl?.let(::load)
                 }
@@ -171,6 +172,7 @@ class FastPage(
 
     private fun event(method: String, params: JSONObject) {
         if (destroyed) return
+        if (method in TOLD || (holds && method in ENDS)) addons.devtools(tab, method, params)
         when (method) {
             "Page.frameNavigated" -> {
                 val frame = params.getJSONObject("frame")
@@ -240,6 +242,15 @@ class FastPage(
 
     // Extensions
 
+    /** Extensions see what the page loads. */
+    private var holds = false
+
+    private fun command(method: String, params: JSONObject) {
+        if (method == "Fetch.enable") send("Network.enable")
+        if (method.startsWith("Fetch.") && method.endsWith("able")) holds = method == "Fetch.enable"
+        blood.send(method, params, (target ?: return).session) { _, _ -> }
+    }
+
     override fun renewAddons() {
         if (target == null) return
         val age = ++scriptsAge
@@ -272,7 +283,7 @@ class FastPage(
     private fun hear(addon: String, world: Int, said: String) {
         // The number becomes part of a script, and a page could try to imitate us.
         val number = said.substringBefore(':').toLongOrNull() ?: return
-        addons.hear(addon, "content", tab, said.substringAfter(':')) { answer ->
+        addons.hear(addon, "content", tab, said.substringAfter(':'), world) { answer ->
             val script = "{const w=globalThis.__addonWaits,done=w?.all.get($number);w?.all.delete($number);done?.(${JSONObject.quote(answer)})}"
             // Styles of extensions don't show up as a change of the page.
             send("Runtime.evaluate", "expression" to script, "contextId" to world) { _, _ -> look() }
@@ -581,6 +592,11 @@ class FastPage(
     private companion object {
         /** What the page calls to say that it changed. */
         const val TELL = "__bloodkiteChanged"
+
+        /** What extensions hear of, and what else if they look at requests. */
+        val TOLD = setOf("Page.frameAttached", "Page.frameNavigated", "Page.frameDetached", "Runtime.executionContextCreated",
+            "Runtime.executionContextDestroyed", "Runtime.executionContextsCleared", "Fetch.requestPaused")
+        val ENDS = setOf("Network.requestServedFromCache", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed")
 
         /** What scripts of extensions call, with the extension after it: `BINDING` in `crates/extensions/src/devtools.rs`. */
         const val SEND = "addonSend-"

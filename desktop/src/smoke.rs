@@ -16,7 +16,7 @@ use std::{
 const PAGE: &str = "<!doctype html><title>Loading</title><style>body{font:18px sans-serif;margin:40px}</style>\
     <h1>Smoke test</h1><p>One tide, two tides, and a third tide.</p><p id=a></p>\
     <script>document.title='Smoke test';window.fromPage=1;document.body.dataset.sees=typeof browser;
-    if(top===window&&location.pathname==='/addon'){const f=document.createElement('iframe');f.src='/addon-frame';document.body.append(f)}document.getElementById('a').textContent=navigator.userAgent</script>";
+    if(top===window&&location.pathname==='/addon'){const f=document.createElement('iframe');f.src='http://127.0.0.1:'+location.port+'/addon-frame';document.body.append(f)}document.getElementById('a').textContent=navigator.userAgent</script>";
 
 /// A page with something for each of our own extensions to do. It then writes down what happened.
 const OURS: &str = r#"<!doctype html><title>Loading</title><style>body{background:#fff;color:#000}</style>
@@ -55,7 +55,17 @@ fn moving(request: &str) -> Option<String> {
 const OURS_WORK: &str = "Ours plain none block no ?a=1 ?keep=1 invert";
 
 /// What the test add-on puts in the page's title when all of it works.
-const EXPECTED: &str = "Add-on works Smoke add-on install 20 data echo! 2 frame rgb(1, 2, 3) undefined undefined";
+const EXPECTED: &str = "Add-on works Smoke add-on install 20 data echo! 2 $FRAME rgb(1, 2, 3) undefined undefined $WEB";
+
+fn expected(engine: EngineKind) -> String {
+    // The engines of Mac and Linux don't let anyone look at requests.
+    let (frame, web) = match engine == EngineKind::Fast || cfg!(windows) {
+        true => ("stopped", "stopped data $CSS headerback"),
+        false => ("open", "open open open open"),
+    };
+    let css = include_str!("../smoke-addon/popup.css").get(..6).expect("long enough").trim();
+    EXPECTED.replace("$FRAME", frame).replace("$WEB", web).replace("$CSS", css)
+}
 
 fn addon() -> Vec<u8> {
     macro_rules! files {
@@ -99,14 +109,17 @@ impl Smoke {
                 let Ok(mut stream) = stream else { continue };
                 std::thread::spawn(move || {
                     let mut request = [0; 4096];
-                    let _ = stream.read(&mut request);
-                    if let Some(answer) = moving(&String::from_utf8_lossy(&request)) {
+                    let size = stream.read(&mut request).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&request[..size]);
+                    if let Some(answer) = moving(&text) {
                         let _ = stream.write_all(answer.as_bytes());
                         return;
                     }
+                    let text = text.to_lowercase();
                     let body = match &request {
                         r if r.starts_with(b"GET /data") => "data",
                         r if r.starts_with(b"GET /ours") => OURS,
+                        r if r.starts_with(b"GET /web-") => if text.contains("x-smoke: yes") { "header" } else { "open" },
                         r if r.starts_with(b"GET /banner_ads/") => "loaded.push('ad')",
                         r if r.starts_with(b"GET /plain.js") => "loaded.push('plain')",
                         _ => PAGE,
@@ -211,7 +224,7 @@ impl Smoke {
                 Stage::Addon(engine)
             }),
             // The first time, the add-on has just been installed.
-            Stage::Addon(engine) => (tab.engine == engine && tab.title == EXPECTED).then(|| {
+            Stage::Addon(engine) => (tab.engine == engine && tab.title == expected(engine)).then(|| {
                 let addon = app.addons.list.iter().find(|a| !a.ours).expect("added");
                 assert_eq!(addon.badge, "ok");
                 app.todo.push(Do::PressAddon(addon.uuid.clone()));

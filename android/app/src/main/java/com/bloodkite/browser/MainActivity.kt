@@ -62,6 +62,7 @@ import androidx.webkit.ProfileStore
 import com.bloodkite.browser.Tab.Notice
 import com.bloodkite.browser.addons.Addon
 import com.bloodkite.browser.addons.Addons
+import com.bloodkite.browser.addons.Collection
 import com.bloodkite.browser.addons.Offer
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Download
@@ -96,7 +97,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /** The browser's one window: a page, the address bar below it, and whatever screen is open on top. */
-class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
+class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App, Collection.Window {
     private val app get() = application as App
     val store get() = app.store
     val blood get() = app.blood
@@ -171,6 +172,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         build()
         addons.app = this
         show()
+        addons.collection.window = this
         if (state == null) handle(intent)
         main.postDelayed(object : Runnable {
             override fun run() {
@@ -597,7 +599,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         cover.removeAllViews()
         cover.visibility = View.GONE
         root.getChildAt(0).importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0)
+        hideKeyboard()
     }
 
     @Deprecated("Android's own replacement needs API 33")
@@ -1353,17 +1355,31 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         main.post {
             val offer = read.mapCatching { addons.offer(file) }
             file.delete()
-            offer.onSuccess(::askAddon).onFailure {
-                AlertDialog.Builder(this).setTitle("This can’t be added").setMessage(it.message).setPositiveButton(android.R.string.ok, null).show()
-            }
+            offer.onSuccess(::askAddon).onFailure { notAdded(it.message.orEmpty()) }
         }
     }
 
-    private fun askAddon(offer: Offer) {
+    override fun notAdded(why: String) {
+        AlertDialog.Builder(this).setTitle("This can’t be added").setMessage(why).setPositiveButton(android.R.string.ok, null).show()
+    }
+
+    override fun collectionChanged() {
+        if (overlays.isNotEmpty()) refreshOverlay()
+    }
+
+    fun hideKeyboard() {
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0)
+    }
+
+    override fun askAddon(offer: Offer) {
         val text = listOfNotNull(
             if (offer.can.isEmpty()) "It asks for no special rights." else "It can:\n" + offer.can.joinToString("\n") { "•  $it" },
             if (offer.missing.isEmpty()) null else "Parts of it won’t work, because this browser doesn’t let extensions ${offer.missing.joinToString(", ")} yet.",
-            if (offer.updates) null else "We didn’t make it and haven’t checked it. Only add it if you trust where you got it.",
+            when {
+                offer.updates -> null
+                offer.collection -> "It comes from Mozilla’s collection. We didn’t make it and haven’t checked it. Only add it if you trust its maker."
+                else -> "We didn’t make it and haven’t checked it. Only add it if you trust where you got it."
+            },
         ).joinToString("\n\n")
         fun decide(yes: Boolean) {
             runCatching { addons.decide(offer, yes) }.onFailure { toast("It wasn’t added: ${it.message}") }
@@ -1789,6 +1805,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         main.removeCallbacksAndMessages(null)
         closePopup()
         addons.app = null
+        addons.collection.window = null
         tabs.all.forEach { it.page?.destroy() }
         if (tabs.all.any { it.private }) endPrivate()
         blood.stop()
