@@ -3,6 +3,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// The version of every app stands in Cargo.toml. 0.1.12 has the version code 112, and 1.2.3 has 10203.
+val appVersion = Regex("""(?m)^version = "(\d+)\.(\d+)\.(\d+)"""")
+    .find(providers.fileContents(rootProject.layout.projectDirectory.file("../Cargo.toml")).asText.get())!!
+    .groupValues.drop(1).map(String::toInt)
+
 android {
     namespace = "com.bloodkite.browser"
     compileSdk = 36
@@ -13,8 +18,8 @@ android {
         applicationId = "com.bloodui.browser"
         minSdk = 28
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.1.11"
+        versionCode = appVersion[0] * 10000 + appVersion[1] * 100 + appVersion[2]
+        versionName = appVersion.joinToString(".")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

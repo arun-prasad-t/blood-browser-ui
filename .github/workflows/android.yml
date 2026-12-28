@@ -1,13 +1,18 @@
 name: Android
 on:
   push:
-    paths: ["android/**", "crates/android/**", "crates/extensions/**", "extensions/**", ".github/workflows/android.yml"]
+    branches: [main]
+    paths: [Cargo.toml, Cargo.lock, "android/**", "crates/android/**", "crates/extensions/**", "extensions/**", .github/workflows/android.yml]
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock, "android/**", "crates/android/**", "crates/extensions/**", "extensions/**", .github/workflows/android.yml]
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
-  group: android-${{ github.ref }}
-  cancel-in-progress: true
+  # A release runs this workflow too, and must not be cancelled by it.
+  group: ${{ github.workflow }}-android-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   engine:
