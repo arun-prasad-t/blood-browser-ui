@@ -13,7 +13,7 @@ enum class Theme(val label: String) { System("Same as phone"), Light("Light"), D
 data class Settings(
     val search: SearchEngine = SearchEngine.DuckDuckGo,
     val theme: Theme = Theme.System,
-    val defaultEngine: Engine = Engine.Full,
+    val defaultEngine: Engine = Engine.Fast,
     /** Only read when the ad blocker is put in place, which is an extension now. */
     val blockAds: Boolean = true,
     /** Ask the search engine for suggestions while typing. Never in private tabs. */
@@ -38,6 +38,9 @@ data class Visit(val url: String, val title: String, val at: Long, val count: In
 data class Bookmark(val url: String, val title: String)
 data class Download(val id: Long, val name: String, val url: String, val at: Long)
 data class SavedTab(val url: String, val title: String, val engine: Engine?, val at: Long)
+
+/** A site that fast pages had to leave: why, how often, and when last. */
+data class Learned(val reason: SwitchReason, val times: Int, val at: Long)
 data class Suggestion(val url: String, val title: String, val bookmarked: Boolean)
 
 /** Everything kept between runs, as JSON files in one folder. Used from one thread; files are written on another. */
@@ -45,6 +48,7 @@ class Store(private val dir: File, private val now: () -> Long = System::current
     private val writer = Executors.newSingleThreadExecutor { Thread(it, "store").apply { isDaemon = true } }
     private val history = ArrayList<Visit>()
     private val sites = sortedMapOf<String, Engine>()
+    private val learned = sortedMapOf<String, Learned>()
 
     val bookmarks = ArrayList<Bookmark>()
     val downloads = ArrayList<Download>()
@@ -62,22 +66,55 @@ class Store(private val dir: File, private val now: () -> Long = System::current
         list("bookmarks") { bookmarks += Bookmark(it.getString("url"), it.getString("title")) }
         list("downloads") { downloads += Download(it.getLong("id"), it.getString("name"), it.getString("url"), it.getLong("at")) }
         obj("sites")?.let { o -> for (k in o.keys()) sites[k] = enumOr(o.optString(k), Engine.Full) }
+        list("learned") { learned[it.getString("site")] = Learned(enumOr(it.getString("reason"), SwitchReason.Crash), it.getInt("times"), it.getLong("at")) }
     }
 
     // Engine choice
 
-    fun engineFor(url: String): Engine = siteChoice(url) ?: if (Address.isWeb(url)) settings.defaultEngine else Engine.Full
+    fun engineFor(url: String): Engine = siteChoice(url) ?: when {
+        !Address.isWeb(url) || Address.site(url)?.let { learned[it] }?.let(::holds) == true -> Engine.Full
+        else -> settings.defaultEngine
+    }
 
     fun siteChoice(url: String): Engine? = Address.site(url)?.let { sites[it] }
 
+    /** A choice that is the same as the default isn't kept. */
     fun rememberEngine(url: String, engine: Engine) {
-        sites[Address.site(url) ?: return] = engine
+        val site = Address.site(url) ?: return
+        forgetEngine(site)
+        if (engine == settings.defaultEngine) return
+        sites[site] = engine
         saveSites()
     }
 
+    /** Forgets what the person chose for the site, and what was learned about it. */
     fun forgetEngine(site: String) {
         if (sites.remove(site) != null) saveSites()
+        if (learned.remove(site) != null) saveLearned()
     }
+
+    /** A fast page of this site had to move to full mode. Never call it for private tabs. */
+    fun learn(url: String, reason: SwitchReason) {
+        val site = Address.site(url) ?: return
+        val old = learned[site]
+        if (reason.learnedAfter == null || old?.reason == SwitchReason.Password) return
+        learned[site] = Learned(reason, (old?.times ?: 0) + 1, now())
+        saveLearned()
+    }
+
+    /** Whether people sign in there, so far as we know. */
+    fun asksPassword(url: String): Boolean = Address.site(url)?.let { learned[it] }?.reason == SwitchReason.Password
+
+    /** Sites that open in full mode because fast pages had to leave them. */
+    fun learned(): Map<String, SwitchReason> = learned.filter { (site, l) -> holds(l) && site !in sites }.mapValues { it.value.reason }
+
+    /** Blood gets better quickly, so sites get a new chance now and then, but not those where someone is signed in. */
+    private fun holds(l: Learned) =
+        l.times >= (l.reason.learnedAfter ?: Int.MAX_VALUE) && (l.reason == SwitchReason.Password || now() - l.at < LEARNED_FOR)
+
+    private fun saveLearned() = save("learned", array(learned.toList()) { (site, l) ->
+        put("site", site).put("reason", l.reason.name).put("times", l.times).put("at", l.at)
+    })
 
     fun sites(): Map<String, Engine> = sites
 
@@ -184,7 +221,7 @@ class Store(private val dir: File, private val now: () -> Long = System::current
     // Files
 
     private fun saveSettings() = settings.run {
-        save("settings", JSONObject().put("search", search.name).put("theme", theme.name).put("defaultEngine", defaultEngine.name)
+        save("settings", JSONObject().put("search", search.name).put("theme", theme.name).put("firstEngine", defaultEngine.name)
             .put("blockAds", blockAds).put("searchSuggestions", searchSuggestions).put("sleepAfterMinutes", sleepAfterMinutes)
             .put("awakeTabs", awakeTabs).put("sleepOnLeave", sleepOnLeave).put("imagesOnWifiOnly", imagesOnWifiOnly)
             .put("textPercent", textPercent).put("keepHistory", keepHistory)
@@ -195,7 +232,8 @@ class Store(private val dir: File, private val now: () -> Long = System::current
         val d = Settings()
         return Settings(
             enumOr(o.optString("search"), d.search), enumOr(o.optString("theme"), d.theme),
-            enumOr(o.optString("defaultEngine"), d.defaultEngine), o.optBoolean("blockAds", d.blockAds),
+            // The name is new, because before Blood became the default every file said Full.
+            enumOr(o.optString("firstEngine"), d.defaultEngine), o.optBoolean("blockAds", d.blockAds),
             o.optBoolean("searchSuggestions", d.searchSuggestions), o.optInt("sleepAfterMinutes", d.sleepAfterMinutes),
             o.optInt("awakeTabs", d.awakeTabs), o.optBoolean("sleepOnLeave", d.sleepOnLeave),
             o.optBoolean("imagesOnWifiOnly", d.imagesOnWifiOnly), o.optInt("textPercent", d.textPercent),
@@ -238,5 +276,6 @@ class Store(private val dir: File, private val now: () -> Long = System::current
     private companion object {
         const val HISTORY_LIMIT = 5000
         const val DOWNLOAD_LIMIT = 200
+        const val LEARNED_FOR = 30L * 24 * 60 * 60 * 1000
     }
 }

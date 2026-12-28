@@ -66,6 +66,7 @@ import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Download
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.core.Https
+import com.bloodkite.browser.core.SwitchReason
 import com.bloodkite.browser.core.Theme
 import com.bloodkite.browser.page.Failure
 import com.bloodkite.browser.page.FastPage
@@ -75,7 +76,6 @@ import com.bloodkite.browser.page.Held
 import com.bloodkite.browser.page.Media
 import com.bloodkite.browser.page.Page
 import com.bloodkite.browser.page.PageHost
-import com.bloodkite.browser.page.SwitchReason
 import com.bloodkite.browser.reader.Article
 import com.bloodkite.browser.reader.Reader
 import com.bloodkite.browser.ui.Kit
@@ -152,7 +152,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
     /** The pop-up of an extension that is open. */
     private var popup: Popup? = null
 
-    /** Offers to bring a closed tab back, for a few seconds. */
+    /** The message of [offer] on the screen, if there is one. */
     private var undo: View? = null
 
     /** Sites someone chose to open without https although HTTPS-only mode is on. Asked again after a restart. */
@@ -509,32 +509,24 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         val text = when (kind) {
             Notice.FullOnce -> "This tab is now in full mode.$signIn"
             Notice.FullAlways -> "$site will always open in full mode.$signIn"
-            Notice.FullForPassword -> "This page asks for a password, so it opened in full mode. Fast mode is too new to trust with passwords."
-            Notice.FullAfterCrash -> "Fast mode couldn’t show this page, so it opened in full mode."
             Notice.FastOnce -> "This tab is now in fast mode.$signIn"
             Notice.FastAlways -> "$site will always open in fast mode.$signIn"
-            Notice.MediaInFast -> "Fast mode can’t play video. Full mode uses your phone’s own web engine. It plays video and needs more memory."
         }
         fun close() {
             tab.notice = null
             showNotice()
         }
         val always = kit.button("Always for this site") {
-            val engine = if (kind == Notice.MediaInFast) Engine.Full else engineOf(tab)
-            switchEngine(tab, engine, true)
+            switchEngine(tab, engineOf(tab), true)
         }
         val buttons = when (kind) {
-            Notice.MediaInFast -> listOf(kit.button("Play in full mode", true) { switchEngine(tab, Engine.Full, false) }, always)
-            Notice.FullOnce, Notice.FullAfterCrash -> listOf(always, kit.button("Back to fast mode") { switchEngine(tab, Engine.Fast, false) })
+            Notice.FullOnce -> listOf(always, kit.button("Back to fast mode") { switchEngine(tab, Engine.Fast, false) })
             Notice.FullAlways -> listOf(kit.button("Back to fast mode") { switchEngine(tab, Engine.Fast, false) })
             Notice.FastOnce -> listOf(always, kit.button("Back to full mode") { switchEngine(tab, Engine.Full, false) })
             Notice.FastAlways -> listOf(kit.button("Back to full mode") { switchEngine(tab, Engine.Full, false) })
-            Notice.FullForPassword -> emptyList()
         }
         val card = kit.column(kit.row(kit.text(text, 15f).weight(1f), kit.iconButton(R.drawable.ic_x, "Close this message", 18) { close() }).apply { gravity = Gravity.TOP })
-        if (buttons.isNotEmpty()) {
-            card.addView(Wrap(this, kit.dp(10)).apply { buttons.forEach(::addView) }.margins(top = 12, right = 8))
-        }
+        card.addView(Wrap(this, kit.dp(10)).apply { buttons.forEach(::addView) }.margins(top = 12, right = 8))
         card.setPadding(kit.dp(16), kit.dp(12), kit.dp(8), kit.dp(14))
         card.background = kit.shape(kit.colors.surface, 12, kit.colors.line)
         notice.addView(card, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(kit.dp(8), kit.dp(8), kit.dp(8), kit.dp(4)) })
@@ -665,9 +657,14 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         address.requestFocus()
     }
 
-    override fun newWindow(): WebView? {
+    override fun newWindow(small: Boolean): WebView? {
         val from = tabs.selected
-        val tab = Tab(from.private).apply { opener = from; engine = Engine.Full }
+        val tab = Tab(from.private).apply {
+            opener = from
+            engine = Engine.Full
+            // Sign-in windows talk to the page that opened them, which only works in the same engine.
+            signingIn = small || from.signingIn || store.asksPassword(from.url)
+        }
         tabs.add(tab)
         val page = makePage(tab, Engine.Full) as? FullPage ?: return null
         tab.page = page
@@ -689,6 +686,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
     private fun select(tab: Tab) {
         val old = tabs.selected
         if (old !== tab) {
+            hideUndo()
             showFullScreen(null) {}
             old.page?.hidden()
             if (old.isStart && old in tabs.all && old.private == tab.private) tabs.all.remove(old)
@@ -741,27 +739,34 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         }
     }
 
-    private fun offerUndo(tab: Tab) {
+    private fun offerUndo(tab: Tab) = offer("Closed ${tab.title.ifEmpty { Address.display(tab.url) }}", "Undo", 1) {
+        tabs.reopen(tab)
+        showAddress()
+        if (overlays.isNotEmpty()) refreshOverlay()
+    }
+
+    /** A small message that leaves by itself, with a button if there is something to do about it. */
+    private fun offer(text: String, action: String?, lines: Int, act: () -> Unit) {
         hideUndo()
         val colors = kit.colors
-        val made = kit.row(kit.text("Closed ${tab.title.ifEmpty { Address.display(tab.url) }}", 15f, colors.surface, lines = 1).weight(1f),
-            kit.text("Undo", 15f, colors.surface, 700).apply {
+        val made = kit.row(kit.text(text, 15f, colors.surface, lines = lines).weight(1f),
+            if (action == null) null else kit.text(action, 15f, colors.surface, 700).apply {
                 gravity = Gravity.CENTER
                 minWidth = kit.dp(64)
-                minHeight = kit.dp(48)
+                setPadding(kit.dp(12), 0, kit.dp(12), 0)
                 background = kit.press(null, 10)
                 accessibilityDelegate = Kit.asButton
                 setOnClickListener {
                     hideUndo()
-                    tabs.reopen(tab)
-                    showAddress()
-                    if (overlays.isNotEmpty()) refreshOverlay()
+                    act()
                 }
             }).apply {
-            setPadding(kit.dp(16), 0, kit.dp(4), 0)
+            minimumHeight = kit.dp(48)
+            setPadding(kit.dp(16), if (lines > 1) kit.dp(8) else 0, kit.dp(4), if (lines > 1) kit.dp(8) else 0)
             background = kit.shape(colors.text, 12)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        made.getChildAt(1)?.minimumHeight = kit.dp(48)
         undo = made
         // Above the bar at the bottom of the list of tabs, and above the address bar.
         root.addView(made, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
@@ -839,6 +844,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         if (typing) endTyping()
         closeAll()
         tabs.selected.upgrade = null
+        tabs.selected.signingIn = false
         load(tabs.selected, url)
         show()
     }
@@ -892,7 +898,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         if (engine == Engine.Fast && tab.private && privateContext == null) {
             tab.url = url
             blood.newContext { made ->
-                if (made == null) switched(tab, Engine.Full, Notice.FullAfterCrash)
+                if (made == null) moveToFull(tab, SwitchReason.Crash)
                 else {
                     privateContext = made
                     if (tab in tabs.all && tab.url == url) load(tab, url)
@@ -920,13 +926,12 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
 
     /** Opens the tab's page in the other engine, for this tab or from now on for the whole site. */
     fun switchEngine(tab: Tab, engine: Engine, always: Boolean) {
-        if (always) {
-            tab.engine = null
-            store.rememberEngine(tab.url, engine)
-        } else {
-            tab.engine = engine
-            // "Back to ..." takes back an "Always" too. Playing one video doesn't.
-            if (tab.notice != Notice.MediaInFast && store.siteChoice(tab.url).let { it != null && it != engine }) Address.site(tab.url)?.let(store::forgetEngine)
+        // Also after "Always": someone who asks for fast mode here wants it although the page has a video.
+        tab.engine = engine
+        if (engine == Engine.Fast) tab.signingIn = false
+        if (always) store.rememberEngine(tab.url, engine) else {
+            // "Back to ..." takes back an "Always" too, and what was learned.
+            if (store.engineFor(tab.url) != engine) Address.site(tab.url)?.let(store::forgetEngine)
         }
         switched(tab, engine, when {
             engine == Engine.Fast -> if (always) Notice.FastAlways else Notice.FastOnce
@@ -934,14 +939,69 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         })
     }
 
-    private fun switched(tab: Tab, engine: Engine, why: Notice) {
-        val same = tab.page?.engine == engine
-        if (!same) {
-            tab.engine = tab.engine ?: engine
-            load(tab, tab.url)
+    private fun switched(tab: Tab, engine: Engine, why: Notice?) {
+        fun show() {
+            tab.notice = why
+            if (tab === tabs.selected) this.show()
         }
-        tab.notice = why
-        if (tab === tabs.selected) show()
+        val old = tab.page
+        if (old?.engine == engine) return show()
+        tab.engine = tab.engine ?: engine
+        val url = tab.url
+        fun move() {
+            load(tab, url)
+            show()
+        }
+        if (engine == Engine.Full && old != null) carryCookies(tab) { if (tab in tabs.all && tab.page === old && tab.url == url) move() } else move()
+    }
+
+    /**
+     * Gives full mode the cookies of a fast page, so that a basket or a session outlives the switch. Never the other
+     * way: what full mode knows must not reach the unaudited engine. A site that full mode already knows keeps its
+     * own cookies, which may hold a sign-in.
+     */
+    private fun carryCookies(tab: Tab, done: () -> Unit) {
+        var waiting = true
+        fun finish() {
+            if (!waiting) return
+            waiting = false
+            done()
+        }
+        val url = tab.url
+        val host = Address.host(url)
+        val params = JSONObject().apply { if (tab.private) privateContext?.let { put("browserContextId", it) } }
+        if (host == null || tab.private && privateContext == null) return finish()
+        blood.send("Storage.getCookies", params) { found, _ ->
+            val jar = if (tab.private) ProfileStore.getInstance().getOrCreateProfile(privateProfile()).cookieManager else CookieManager.getInstance()
+            if (waiting && found != null && jar.getCookie(url).isNullOrEmpty()) for (cookie in Cookies.of(found, host)) jar.setCookie(url, cookie)
+            finish()
+        }
+        // The answer comes from the engine's front process, so it takes no time even if the page hangs.
+        main.postDelayed(::finish, 500)
+    }
+
+    /** A page that can't stay in fast mode moves by itself, and a small message says so. */
+    private fun moveToFull(tab: Tab, reason: SwitchReason) {
+        if (!tab.private) store.learn(tab.url, reason)
+        tab.engine = Engine.Full
+        tab.movedAt = SystemClock.elapsedRealtime()
+        if (reason == SwitchReason.Password) tab.signingIn = true
+        switched(tab, Engine.Full, null)
+        if (tab !== tabs.selected) return
+        // Going back would only lead here again when it is about a password.
+        offer(reason.told, if (reason == SwitchReason.Password) null else "Undo", 3) { switchEngine(tab, Engine.Fast, false) }
+    }
+
+    /** Whether a tab in full mode stays there on its way to another site, which would open in fast mode by itself. */
+    private fun staysFull(tab: Tab, url: String): Boolean {
+        if (tab.signingIn || store.asksPassword(tab.url)) {
+            tab.signingIn = true
+            // Back from another site's sign-in page, so here the person has an account as well.
+            if (Address.site(url) in tab.sites && !tab.private) store.learn(url, SwitchReason.Password)
+            return true
+        }
+        // The page moved here a moment ago and full mode was sent on to another address of the site.
+        return SystemClock.elapsedRealtime() - tab.movedAt < 10_000
     }
 
     /** The engine's front process ended, for example because Android needed its memory. */
@@ -953,7 +1013,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
             val tab = tabs.selected
             // Try the engine once more. If it stops again at once, the page is likely the cause.
             val now = System.currentTimeMillis()
-            if (now - lastBloodStop < 20_000) switched(tab, Engine.Full, Notice.FullAfterCrash) else {
+            if (now - lastBloodStop < 20_000) moveToFull(tab, SwitchReason.Crash) else {
                 wake(tab)
                 show()
             }
@@ -1002,6 +1062,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
                 tab.notice = null
             }
             if (moved) tab.title = ""
+            Address.site(url)?.let(tab.sites::add)
             tab.url = url
             tab.failure = null
             if (!tab.private) {
@@ -1009,9 +1070,8 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
                 lastVisit = url
                 tabs.save()
             }
-            // A link or redirect can lead to a site that has its own engine.
-            val choice = store.siteChoice(url)
-            if (tab.page?.engine == Engine.Fast && tab.engine == null && choice == Engine.Full) return load(tab, url)
+            // A link or redirect can lead to a site that opens in full mode.
+            if (tab.page?.engine == Engine.Fast && tab.engine == null && Address.isWeb(url) && store.engineFor(url) == Engine.Full) return load(tab, url)
             if (current) show()
         }
 
@@ -1058,6 +1118,13 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
 
         override fun onFailure(url: String, failure: Failure, detail: String) {
             tab.upgrade?.let { if (it.to == url && isOnline() && (failure == Failure.Insecure || failure == Failure.Other)) return noHttps(tab, it.from) }
+            // Full mode reaches some sites that Blood can't, and says better what is wrong with the others. An extension
+            // that stopped the page would do so there as well.
+            if (tab.page?.engine == Engine.Fast && tab.engine == null && isOnline() && "BLOCKED_BY_CLIENT" !in detail &&
+                (failure == Failure.Insecure || failure == Failure.Other)) {
+                tab.url = url
+                return moveToFull(tab, SwitchReason.Failed)
+            }
             tab.url = url
             tab.failure = Tab.Failed(url, failure, detail)
             if (current) show()
@@ -1095,21 +1162,11 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         }
 
         override fun onSwitchNeeded(reason: SwitchReason) {
-            when (reason) {
-                SwitchReason.Media -> {
-                    if (tab.notice == Notice.MediaInFast) return
-                    tab.notice = Notice.MediaInFast
-                    if (current) showNotice()
-                }
-                SwitchReason.Password -> {
-                    tab.engine = Engine.Full
-                    switched(tab, Engine.Full, Notice.FullForPassword)
-                }
-                SwitchReason.Crash -> {
-                    tab.engine = Engine.Full
-                    switched(tab, Engine.Full, Notice.FullAfterCrash)
-                }
-            }
+            // It may already be on its way.
+            if (tab.page?.engine != Engine.Fast || tab.engine == Engine.Full) return
+            // Someone asked for fast mode here in spite of the reason. Passwords don't go through it all the same.
+            if (tab.engine == Engine.Fast && reason != SwitchReason.Crash && reason != SwitchReason.Password) return
+            moveToFull(tab, reason)
         }
 
         override fun takesOver(url: String, byGesture: Boolean): Boolean {
@@ -1127,7 +1184,8 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
                     main.post { if (tab in tabs.all) secured(tab, url) }
                     return true
                 }
-                val toFast = blood.supported && tab.engine == null && store.siteChoice(url) == Engine.Fast && tab.page?.engine == Engine.Full
+                val toFast = blood.supported && tab.page?.engine == Engine.Full && Address.site(url) != Address.site(tab.url) &&
+                    store.engineFor(url) == Engine.Fast && !staysFull(tab, url)
                 if (toFast) main.post { load(tab, url) }
                 return toFast
             }

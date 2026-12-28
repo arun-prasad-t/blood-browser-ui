@@ -16,8 +16,8 @@ use std::{
 const WATCHED_FOR: Duration = Duration::from_secs(20);
 const WORLD: &str = "app";
 const PAGE_SCRIPT: &str = include_str!("page.js");
-const NEEDS_SCRIPT: &str = include_str!("needs.js");
-const GRAPHICS_SCRIPT: &str = include_str!("graphics.js");
+const NEEDS_SCRIPT: &str = include_str!("../shared/needs.js");
+const GRAPHICS_SCRIPT: &str = include_str!("../shared/graphics.js");
 
 pub struct Options {
     pub program: PathBuf,

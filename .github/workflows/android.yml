@@ -1,7 +1,7 @@
 name: Android
 on:
   push:
-    paths: ["android/**", "crates/android/**", "crates/extensions/**", "extensions/**", ".github/workflows/android.yml"]
+    paths: ["android/**", "crates/android/**", "crates/blood-engine/shared/**", "crates/extensions/**", "extensions/**", ".github/workflows/android.yml"]
   workflow_dispatch:
 permissions:
   contents: read

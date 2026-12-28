@@ -8,6 +8,7 @@ import android.graphics.RectF
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.widget.EditText
 import android.view.ViewGroup
@@ -16,6 +17,7 @@ import com.bloodkite.browser.blood.Blood
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.core.Settings
+import com.bloodkite.browser.core.SwitchReason
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -59,7 +61,6 @@ class FastPage(
     /** Where the page itself believes it is scrolled to. */
     private var pageX = 0f
     private var pageY = 0f
-    private var mediaTold = ""
 
     /** The worlds of extensions in the main frame as it is now, with the number that the engine gave them. */
     private val worlds = HashMap<String, Int>()
@@ -106,10 +107,53 @@ class FastPage(
                     send("Runtime.enable")
                     send("Runtime.addBinding", "name" to TELL)
                     send("Page.addScriptToEvaluateOnNewDocument", "source" to SETUP)
+                    send("Runtime.addBinding", "name" to NEEDS, "executionContextName" to WORLD)
+                    send("Page.addScriptToEvaluateOnNewDocument", "source" to script("needs.js"), "worldName" to WORLD)
+                    send("Page.addScriptToEvaluateOnNewDocument", "source" to script("graphics.js"))
                     renewAddons()
                     waitingUrl?.let(::load)
                 }
             }
+        }
+    }
+
+    private fun script(name: String) = activity.assets.open(name).bufferedReader().use { it.readText() }
+
+    // Pages that keep the engine busy
+
+    /** When the page was asked whether it still answers, and hasn't. */
+    private var pulseAt: Long? = null
+    private var watchedUntil = 0L
+    private var dialogOpen = false
+
+    /** Asks the page every second for a while. Pages get stuck after they loaded something or were touched. */
+    private fun watch() {
+        val now = SystemClock.uptimeMillis()
+        val running = now < watchedUntil || pulseAt != null
+        watchedUntil = now + WATCHED_FOR
+        if (!running) pulse.run()
+    }
+
+    private val pulse = object : Runnable {
+        override fun run() {
+            main.removeCallbacks(this)
+            if (destroyed || target == null) return
+            val now = SystemClock.uptimeMillis()
+            val asked = pulseAt
+            when {
+                !visible || dialogOpen -> if (asked != null) pulseAt = now
+                asked == null -> {
+                    if (now >= watchedUntil) return
+                    pulseAt = now
+                    this@FastPage.run("0") { pulseAt = null }
+                }
+                now - asked >= PATIENCE -> {
+                    pulseAt = null
+                    watchedUntil = 0
+                    return host.onSwitchNeeded(SwitchReason.Slow)
+                }
+            }
+            main.postDelayed(this, 1000)
         }
     }
 
@@ -137,7 +181,7 @@ class FastPage(
                 generation++
                 pageX = 0f
                 pageY = 0f
-                mediaTold = ""
+                watch()
                 view.stopEditing()
                 view.clear()
                 host.onAddress(url)
@@ -151,15 +195,20 @@ class FastPage(
                 look()
             }
             "Page.domContentEventFired" -> look()
-            "Page.frameStartedLoading" -> if (params.optString("frameId") == target?.id) host.onProgress(15)
+            "Page.frameStartedLoading" -> if (params.optString("frameId") == target?.id) {
+                watch()
+                host.onProgress(15)
+            }
             "Page.frameStoppedLoading" -> if (params.optString("frameId") == target?.id) {
                 host.onProgress(100)
+                watch()
                 look()
             }
             // Pictures of a page that only scrolled are still good.
             "Runtime.bindingCalled" -> {
                 val name = params.optString("name")
-                if (name == TELL) look(params.optString("payload") != "scroll")
+                if (name == NEEDS) needed(params.optString("payload"))
+                else if (name == TELL) look(params.optString("payload") != "scroll")
                 else if (name.startsWith(SEND)) hear(name.removePrefix(SEND), params.optInt("executionContextId"), params.optString("payload"))
             }
             "Runtime.executionContextCreated" -> {
@@ -176,6 +225,17 @@ class FastPage(
                 host.onSwitchNeeded(SwitchReason.Crash)
             }
         }
+    }
+
+    private fun needed(said: String) {
+        host.onSwitchNeeded(when (runCatching { JSONObject(said).optString("need") }.getOrNull()) {
+            "password" -> SwitchReason.Password
+            "media" -> SwitchReason.Media
+            "graphics" -> SwitchReason.Graphics
+            "check" -> SwitchReason.Check
+            "blank" -> SwitchReason.Blank
+            else -> return
+        })
     }
 
     // Extensions
@@ -256,12 +316,6 @@ class FastPage(
     }
 
     private fun show(page: JSONObject) {
-        if (page.getBoolean("password")) return host.onSwitchNeeded(SwitchReason.Password)
-        val url = page.getString("url")
-        if (page.getBoolean("media") && mediaTold != url) {
-            mediaTold = url
-            host.onSwitchNeeded(SwitchReason.Media)
-        }
         host.onTitle(page.getString("title"))
         view.pageColor = Color.rgb(page.getInt("r"), page.getInt("g"), page.getInt("b"))
         view.setPageSize(page.getDouble("w").toFloat().coerceAtMost(MAX_WIDTH), page.getDouble("h").toFloat())
@@ -329,6 +383,7 @@ class FastPage(
         send("Input.dispatchMouseEvent", "type" to "mouseWheel", "x" to x, "y" to y, "deltaX" to dx, "deltaY" to dy)
 
     override fun onTap(x: Float, y: Float) = syncScroll {
+        watch()
         val px = x - pageX
         val py = y - pageY
         send("Input.dispatchMouseEvent", "type" to "mouseMoved", "x" to px, "y" to py)
@@ -376,7 +431,12 @@ class FastPage(
     private fun dialog(params: JSONObject) {
         val type = params.optString("type")
         val input = if (type == "prompt") EditText(activity).apply { setText(params.optString("defaultPrompt")) } else null
-        fun answer(yes: Boolean) = send("Page.handleJavaScriptDialog", "accept" to yes, "promptText" to input?.text.toString())
+        dialogOpen = true
+        fun answer(yes: Boolean) {
+            dialogOpen = false
+            if (pulseAt != null) pulseAt = SystemClock.uptimeMillis()
+            send("Page.handleJavaScriptDialog", "accept" to yes, "promptText" to input?.text.toString())
+        }
         AlertDialog.Builder(activity).setTitle(Address.display(params.optString("url"))).setMessage(params.optString("message")).setView(input)
             .setPositiveButton(android.R.string.ok) { _, _ -> answer(true) }
             .setOnCancelListener { answer(type == "alert") }
@@ -524,6 +584,14 @@ class FastPage(
 
         /** What scripts of extensions call, with the extension after it: `BINDING` in `crates/extensions/src/devtools.rs`. */
         const val SEND = "addonSend-"
+
+        /** What `needs.js` calls, and the world it has to itself. */
+        const val NEEDS = "appTell"
+        const val WORLD = "app"
+        const val WATCHED_FOR = 20_000L
+
+        /** Blood ends a script after about five seconds and leaves the page half done, so this is a good deal shorter. */
+        const val PATIENCE = 3000L
         const val DESKTOP_WIDTH = 980
         const val MAX_WIDTH = 1600f
         const val LOOK_GAP = 120L
@@ -552,11 +620,9 @@ class FastPage(
 
         const val LOOK = """(()=>{const d=document,r=d.documentElement,b=d.body||r;
             const rgb=e=>{const m=getComputedStyle(e).backgroundColor.match(/[\d.]+/g)||[];return m.length>3&&+m[3]===0?null:m.slice(0,3).map(Number)};
-            const c=rgb(b)||rgb(r)||[255,255,255],seen=e=>{const q=e.getBoundingClientRect();return q.width>0&&q.height>0};
-            return JSON.stringify({url:location.href,title:d.title,x:scrollX,y:scrollY,
-            w:Math.max(r.scrollWidth,innerWidth),h:Math.max(r.scrollHeight,innerHeight),r:c[0]|0,g:c[1]|0,b:c[2]|0,
-            password:[...d.querySelectorAll('input[type=password]')].some(seen),
-            media:[...d.querySelectorAll('video,audio[controls]')].some(seen)})})()"""
+            const c=rgb(b)||rgb(r)||[255,255,255];
+            return JSON.stringify({title:d.title,x:scrollX,y:scrollY,
+            w:Math.max(r.scrollWidth,innerWidth),h:Math.max(r.scrollHeight,innerHeight),r:c[0]|0,g:c[1]|0,b:c[2]|0})})()"""
 
         const val FOCUSED = """(()=>{const e=document.activeElement;if(!e)return'';
             if(e.tagName==='SELECT'&&!e.disabled)return JSON.stringify({kind:'select',selected:e.selectedIndex,options:[...e.options].map(o=>o.label||o.text)});

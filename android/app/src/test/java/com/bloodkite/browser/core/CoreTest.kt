@@ -45,10 +45,9 @@ class CoreTest {
 
     @Test fun engineChoiceIsRememberedPerSite() {
         val store = Store(folder.root)
-        assertEquals(Engine.Full, store.engineFor("https://example.com/"))
-        store.rememberEngine("https://www.example.com/a", Engine.Fast)
-        assertEquals(Engine.Fast, store.engineFor("http://example.com/b"))
-        store.settings = store.settings.copy(defaultEngine = Engine.Fast)
+        assertEquals(Engine.Fast, store.engineFor("https://example.com/"))
+        store.rememberEngine("https://www.example.com/a", Engine.Full)
+        assertEquals(Engine.Full, store.engineFor("http://example.com/b"))
         store.rememberEngine("https://video.example/", Engine.Full)
         store.flush()
         val again = Store(folder.root)
@@ -57,6 +56,41 @@ class CoreTest {
         assertEquals(Engine.Full, again.engineFor("about:blank"))
         again.forgetEngine("video.example")
         assertEquals(Engine.Fast, again.engineFor("https://video.example/x"))
+    }
+
+    @Test fun settingsFromBeforeBloodWasTheDefaultGetTheNewOne() {
+        folder.root.resolve("settings.json").writeText("""{"defaultEngine":"Full","keepHistory":false}""")
+        val store = Store(folder.root)
+        assertEquals(Engine.Fast, store.settings.defaultEngine)
+        assertEquals(false, store.settings.keepHistory)
+        store.settings = store.settings.copy(defaultEngine = Engine.Full)
+        store.flush()
+        assertEquals(Engine.Full, Store(folder.root).settings.defaultEngine)
+    }
+
+    @Test fun sitesThatFastPagesHadToLeaveAreLearned() {
+        var time = 1L
+        val bank = "https://bank.example/login"
+        val film = "https://film.example/"
+        val first = Store(folder.root) { time }
+        first.learn(bank, SwitchReason.Password)
+        first.learn(film, SwitchReason.Media)
+        repeat(3) { first.learn("https://down.example/", SwitchReason.Failed) }
+        assertEquals(Engine.Full, first.engineFor("https://bank.example/"))
+        assertEquals(Engine.Fast, first.engineFor(film))
+        first.learn(film, SwitchReason.Media)
+        first.flush()
+
+        val store = Store(folder.root) { time }
+        assertEquals(mapOf("bank.example" to SwitchReason.Password, "film.example" to SwitchReason.Media), store.learned())
+        assertTrue(store.asksPassword(bank) && !store.asksPassword(film) && !store.asksPassword("about:blank"))
+        // A month later only the site with the password is still known.
+        time += 31L * 24 * 60 * 60 * 1000
+        assertEquals(Engine.Fast, store.engineFor(film))
+        assertEquals(Engine.Full, store.engineFor(bank))
+        // The person's word counts more.
+        store.rememberEngine(bank, Engine.Fast)
+        assertEquals(Engine.Fast, store.engineFor(bank))
     }
 
     @Test fun historyBookmarksAndTabsSurviveARestart() {
