@@ -101,7 +101,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true => std::env::temp_dir().join(format!("bloodkite-smoke-{}", std::process::id())),
         false => data_dir(),
     };
-    let store = Store::open(folder)?;
+    let mut store = Store::open(folder)?;
+    if trying {
+        // Ours would hide what theirs do.
+        store.settings.block_ads = false;
+    }
+    if trying && std::env::var_os("TRY_FAST").is_some() {
+        store.settings.default_engine = bloodkite_core::EngineKind::Fast;
+    }
     let lock = File::create(store.dir().join("lock"))?;
     if let Err(TryLockError::WouldBlock) = lock.try_lock() {
         // Already running. That window picks this file up.

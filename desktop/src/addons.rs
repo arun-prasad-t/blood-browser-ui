@@ -30,6 +30,8 @@ pub const ORIGIN: &str = if cfg!(windows) { "https://moz-extension." } else { "m
 /// Our own ad blocker, which the settings know too.
 pub const AD_BLOCKER: &str = "ad-blocker@bloodkite";
 
+type Door = Box<dyn Fn(&str, Value)>;
+
 /// The answer to a request that ran on another thread.
 struct Fetched {
     addon: String,
@@ -59,6 +61,8 @@ struct Shared {
     replies: RefCell<(u64, HashMap<u64, Respond>)>,
     /// Actions for the app, which it takes in its next frame.
     rest: RefCell<Vec<Action>>,
+    /// Ways to send DevTools commands to tabs. Requests wait for them, so they are used at once.
+    doors: RefCell<HashMap<TabId, Door>>,
     ctx: egui::Context,
 }
 
@@ -93,7 +97,7 @@ impl Addons {
         };
         let mut host = Host::open(folder, platform)?;
         host.provide(OURS, |o| o.on && (o.id() != AD_BLOCKER || block_ads))?;
-        let shared = Shared { replies: RefCell::default(), rest: RefCell::default(), ctx: ctx.clone() };
+        let shared = Shared { replies: RefCell::default(), rest: RefCell::default(), doors: RefCell::default(), ctx: ctx.clone() };
         let mut addons = Self {
             list: host.list(),
             host: Arc::new(Mutex::new(host)),
@@ -141,10 +145,11 @@ impl Addons {
                 id
             };
             if std::env::var_os("ADDON_LOG").is_some() {
-                eprintln!("{:?} {:?} {reply}: {}", said.kind, said.tab, said.text.chars().take(300).collect::<String>());
+                eprintln!("{:?} {:?} {reply}: {}", said.kind, said.tab, said.text.chars().take(900).collect::<String>());
             }
             let mut host = host.lock().unwrap();
-            host.message(&said.addon, said.kind, said.tab, &said.text, reply);
+            let frame = said.tab.and_then(|t| host.frame_of(t, said.context?));
+            host.message_in(&said.addon, said.kind, said.tab, frame, &said.text, reply);
             pass_on(&mut host, &shared);
         })
     }
@@ -154,20 +159,46 @@ impl Addons {
         let Some((addon, number, text)) = devtools::read(binding, payload) else { return };
         let number = number.to_string();
         let respond = Box::new(move |text: &str| engine.run_in(page, context, &devtools::answer(&number, text)));
-        self.hear()(Said { addon: addon.into(), kind: Kind::Content, tab: Some(tab), text: text.into(), respond });
+        self.hear()(Said { addon: addon.into(), kind: Kind::Content, tab: Some(tab), text: text.into(), context: Some(context), respond });
     }
 
     /// What a page in fast mode needs so that add-ons work in it.
-    pub fn setup(&self, url: &str, private: bool, size: (u32, u32, f64)) -> Setup {
-        let host = self.host.lock().unwrap();
+    pub fn setup(&self, tab: TabId, url: &str, private: bool, size: (u32, u32, f64)) -> Setup {
+        let mut host = self.host.lock().unwrap();
         Setup {
             url: url.into(),
             private,
             size,
+            commands: host.devtools_open(tab, private),
             blocked: self.blocked(private, &host_of(url)),
             bindings: host.worlds(private).into_iter().map(|(addon, world)| (format!("{}{addon}", devtools::BINDING), world)).collect(),
             scripts: host.scripts(private).into_iter().map(|s| (s.world, s.source)).collect(),
         }
+    }
+
+    /// Lets add-ons reach a page in fast mode that was just opened.
+    pub fn opened_fast(&self, tab: TabId, engine: Remote, page: PageId) {
+        self.shared.doors.borrow_mut().insert(tab, Box::new(move |method, params| engine.command(page, method, params)));
+    }
+
+    /// The same for a page in full mode, if its engine can do this.
+    fn opened_full(&self, tab: TabId, view: &WebView, private: bool) -> Vec<(String, Value)> {
+        let Some(door) = bridge::door(view) else { return Vec::new() };
+        self.shared.doors.borrow_mut().insert(tab, door);
+        self.host.lock().unwrap().devtools_open(tab, private)
+    }
+
+    /// Something that add-ons may want to know happened in a tab's page.
+    pub fn devtools(&mut self, tab: TabId, method: &str, params: &Value) {
+        self.with(|h| h.devtools(tab, method, params));
+    }
+
+    pub fn tab_gone(&mut self, tab: TabId) {
+        self.shared.doors.borrow_mut().remove(&tab);
+        self.with(|h| {
+            h.tab_gone(tab);
+            h.devtools_gone(tab);
+        });
     }
 
     /// Reads the add-ons' rules anew. Open pages follow with [`Addons::block`].
@@ -188,10 +219,20 @@ impl Addons {
     }
 
     /// What a tab's view needs so that add-ons work in it.
-    pub fn plan(&self, tab: TabId, own: Option<String>, private: bool) -> Plan {
-        let host = self.host.lock().unwrap();
+    pub fn plan(&self, view: &WebView, tab: TabId, own: Option<String>, private: bool) -> Plan {
         let page = own.is_some();
+        let commands = if page { Vec::new() } else { self.opened_full(tab, view, private) };
+        let host = self.host.lock().unwrap();
+        let (to, shared) = (Arc::clone(&self.host), Rc::downgrade(&self.shared));
+        let devtools = Rc::new(move |method: &str, params: Value| {
+            let Some(shared) = shared.upgrade() else { return };
+            let mut host = to.lock().unwrap();
+            host.devtools(tab, method, &params);
+            pass_on(&mut host, &shared);
+        });
         Plan {
+            commands,
+            devtools: Some(devtools),
             tab: Some(tab),
             own: own.map(|a| (a, Kind::Page)),
             worlds: if page { Vec::new() } else { host.worlds(private) },
@@ -243,7 +284,7 @@ impl Addons {
         // A web page in this view would get the add-on's rights.
         let builder = builder.with_navigation_handler(move |url| url.starts_with(&base) || url == "about:blank");
         let view = builder.build_as_child(window)?;
-        let plan = Plan { tab: None, own: Some((addon.into(), kind)), worlds: Vec::new(), scripts: Vec::new(), hear: self.hear() };
+        let plan = Plan { commands: Vec::new(), devtools: None, tab: None, own: Some((addon.into(), kind)), worlds: Vec::new(), scripts: Vec::new(), hear: self.hear() };
         plan.start(&view, url);
         Ok(view)
     }
@@ -390,9 +431,13 @@ fn pass_on(host: &mut Host, shared: &Shared) {
             let responder = shared.replies.borrow_mut().1.remove(&reply);
             if let Some(r) = responder {
                 if std::env::var_os("ADDON_LOG").is_some() {
-                    eprintln!("answer {reply}: {}", text.chars().take(300).collect::<String>());
+                    eprintln!("answer {reply}: {}", text.chars().take(900).collect::<String>());
                 }
                 r(&text);
+            }
+        } else if let Action::DevTools { tab, method, params } = action {
+            if let Some(door) = shared.doors.borrow().get(&tab) {
+                door(&method, params);
             }
         } else {
             if std::env::var_os("ADDON_LOG").is_some() {

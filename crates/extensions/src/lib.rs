@@ -13,7 +13,7 @@ mod pattern;
 mod rules;
 mod scripts;
 
-pub use host::{Action, Host, Info, Kind, MenuItem, Offer, Platform, Resource, Rules, Tab, SCHEME};
+pub use host::{Action, Host, Info, Kind, MenuItem, Offer, Platform, Resource, Rules, Tab, Verdict, SCHEME};
 pub use ours::{Ours, OURS};
 pub use package::pack;
 pub use pattern::Patterns;

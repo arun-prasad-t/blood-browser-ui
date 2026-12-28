@@ -15,7 +15,7 @@ mod engine;
 #[path = "windows.rs"]
 mod engine;
 
-pub use engine::{run, Blocker};
+pub use engine::{door, run, Blocker};
 pub use extensions::devtools;
 
 /// JavaScript for a function that hands text to the app. It works in every engine that this
@@ -36,6 +36,8 @@ pub struct Said {
     pub kind: Kind,
     pub tab: Option<u64>,
     pub text: String,
+    /// Where it runs, if its engine has a number for that.
+    pub context: Option<i64>,
     pub respond: Respond,
 }
 
@@ -50,6 +52,9 @@ pub struct Plan {
     pub worlds: Vec<(String, String)>,
     pub scripts: Vec<Script>,
     pub hear: Hear,
+    /// DevTools commands that are sent before anything loads, and who hears what comes of them.
+    pub commands: Vec<(String, serde_json::Value)>,
+    pub devtools: Option<Rc<dyn Fn(&str, serde_json::Value)>>,
 }
 
 impl Plan {
