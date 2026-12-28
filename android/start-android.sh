@@ -12,6 +12,12 @@ if [ "$1" -lt 12 ]; then
     image=$1.0.0-latest
     lscpu | grep -q 32-bit || docker run --rm --privileged tonistiigi/binfmt --install arm
 fi
+# Docker's servers sometimes refuse a download that they allow a moment later.
+for wait in 10 30 60 0; do
+    docker pull -q "redroid/redroid:$image" && break
+    [ "$wait" = 0 ] && exit 1
+    sleep "$wait"
+done
 webview=()
 if [ -n "${2:-}" ]; then
     place=$(docker export "$(docker create "redroid/redroid:$image")" | tar t | grep '/webview\.apk$' | head -1)

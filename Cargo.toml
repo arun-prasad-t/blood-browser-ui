@@ -3,7 +3,8 @@ resolver = "2"
 members = ["crates/core", "crates/blood-engine", "crates/extensions", "crates/android", "desktop"]
 
 [workspace.package]
-version = "0.1.0"
+# The version of every app. Android takes its version code from it too.
+version = "0.1.12"
 edition = "2021"
 publish = false
 
