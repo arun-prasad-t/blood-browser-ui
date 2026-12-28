@@ -20,15 +20,28 @@ jobs:
         with: { name: test-apks, path: apks, run-id: 52221824226, github-token: "${{ github.token }}" }
       - run: |
           sudo apt-get update -q >/dev/null; sudo apt-get install -yq adb >/dev/null
-          curl -fsSL -o chrome.zip https://storage.googleapis.com/chromium-browser-snapshots/Android_Arm64/1782726/chrome-android.zip
-          unzip -q -j chrome.zip chrome-android/apks/SystemWebView.apk -d webview; rm chrome.zip
-          bash android/start-android.sh 15 webview/SystemWebView.apk
+          bash android/start-android.sh 15
           adb install -r -g "$(find apks -name app-debug.apk)"
-      - run: node .github/video/android.mjs shots
+      - run: node .github/video/android.mjs shots youtube-watch youtube-short ted w3schools tiktok hlsjs drm dailymotion
       - if: always()
         uses: actions/upload-artifact@v6
         with: { name: video-android, path: shots }
+  blood:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          sh desktop/package/blood.sh linux-x64 /tmp/blood
+          sudo apt-get install -yq fontconfig fonts-liberation >/dev/null
+          node .github/video/blood.mjs /tmp/blood/blood-browser shots
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: video-blood, path: shots }
   linux:
+    strategy:
+      fail-fast: false
+      matrix: { extra: ["", gstreamer1.0-plugins-bad] }
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -36,7 +49,7 @@ jobs:
         with: { name: bloodkite-linux, path: dist, run-id: 52221824069, github-token: "${{ github.token }}" }
       - run: |
           sudo apt-get update -q >/dev/null
-          sudo apt-get install -yq ./dist/bloodkite-linux-x64.deb xvfb openbox imagemagick xdotool libgl1-mesa-dri >/dev/null
+          sudo apt-get install -yq ./dist/bloodkite-linux-x64.deb ${{ matrix.extra }} xvfb openbox imagemagick xdotool libgl1-mesa-dri >/dev/null
           gst-inspect-1.0 2>/dev/null | grep -cE "avdec_h264|vp9dec|opus" || true
           mkdir -p shots
           cat > one.sh <<'S'
@@ -47,16 +60,12 @@ jobs:
           xdotool mousemove 680 430 click 1; sleep 8; import -window root "shots/$1-3.png"; sleep 5; import -window root "shots/$1-4.png"
           S
           while read name url; do echo "## $name"; xvfb-run -a -s "-screen 0 1360x860x24" sh one.sh $name "$url"; grep -vi libEGL shots/$name.log | tail -8; pkill -f bloodkite || true; done <<'S'
-          youtube-watch https://www.youtube.com/watch?v=aqz-KE-bpKQ
-          youtube-home https://www.youtube.com/
-          vimeo https://vimeo.com/76979871
-          dailymotion https://www.dailymotion.com/
-          twitch https://www.twitch.tv/directory
-          archive https://archive.org/details/BigBuckBunny_124
           ted https://www.ted.com/talks/sir_ken_robinson_do_schools_kill_creativity
-          w3schools https://www.w3schools.com/html/html5_video.asp
           hlsjs https://hlsjs.video-dev.org/demo/
+          plyr https://plyr.io/
+          file https://test-videos.co.uk/bigbuckbunny/mp4-h264
+          direct https://www.w3schools.com/html/mov_bbb.mp4
           S
       - if: always()
         uses: actions/upload-artifact@v6
-        with: { name: video-linux, path: shots }
+        with: { name: "video-linux${{ matrix.extra && '-bad' }}", path: shots }
