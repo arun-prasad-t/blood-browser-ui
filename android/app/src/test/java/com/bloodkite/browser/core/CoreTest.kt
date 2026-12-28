@@ -73,6 +73,9 @@ class CoreTest {
         val bank = "https://bank.example/login"
         val film = "https://film.example/"
         val first = Store(folder.root) { time }
+        assertEquals(Engine.Full, first.engineFor("https://film.example/clip.MP4?from=mail#t=5"))
+        assertEquals(Engine.Fast, first.engineFor("https://film.example/clip.mp4/about"))
+        assertEquals(Engine.Fast, first.engineFor("https://film.example/?file=clip.mp4"))
         first.learn(bank, SwitchReason.Password)
         first.learn(film, SwitchReason.Media)
         repeat(3) { first.learn("https://down.example/", SwitchReason.Failed) }

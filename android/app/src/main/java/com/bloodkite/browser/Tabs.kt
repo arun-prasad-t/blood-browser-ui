@@ -29,6 +29,9 @@ class Tab(val private: Boolean, var url: String = "", var title: String = "") {
     /** When the page last moved to full mode by itself. */
     var movedAt = Long.MIN_VALUE / 2
 
+    /** Someone tapped a video in fast mode, so it plays in full mode without a second tap. */
+    var playsAtOnce = false
+
     /** Every site this tab has been to. */
     val sites = HashSet<String>()
     var progress = 100

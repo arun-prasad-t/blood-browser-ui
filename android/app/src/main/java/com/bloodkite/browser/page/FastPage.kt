@@ -109,7 +109,7 @@ class FastPage(
                     send("Page.addScriptToEvaluateOnNewDocument", "source" to SETUP)
                     send("Runtime.addBinding", "name" to NEEDS, "executionContextName" to WORLD)
                     send("Page.addScriptToEvaluateOnNewDocument", "source" to script("needs.js"), "worldName" to WORLD)
-                    send("Page.addScriptToEvaluateOnNewDocument", "source" to script("graphics.js"))
+                    send("Page.addScriptToEvaluateOnNewDocument", "source" to script("hooks.js"))
                     addons.openFast(tab, private, ::command)
                     renewAddons()
                     waitingUrl?.let(::load)
@@ -393,7 +393,12 @@ class FastPage(
     override fun onDrag(x: Float, y: Float, dx: Float, dy: Float) =
         send("Input.dispatchMouseEvent", "type" to "mouseWheel", "x" to x, "y" to y, "deltaX" to dx, "deltaY" to dy)
 
+    /** When someone last tapped on the page. */
+    var tappedAt = Long.MIN_VALUE / 2
+        private set
+
     override fun onTap(x: Float, y: Float) = syncScroll {
+        tappedAt = SystemClock.elapsedRealtime()
         watch()
         val px = x - pageX
         val py = y - pageY

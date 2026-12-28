@@ -17,7 +17,7 @@ const WATCHED_FOR: Duration = Duration::from_secs(20);
 const WORLD: &str = "app";
 const PAGE_SCRIPT: &str = include_str!("page.js");
 const NEEDS_SCRIPT: &str = include_str!("../shared/needs.js");
-const GRAPHICS_SCRIPT: &str = include_str!("../shared/graphics.js");
+const HOOKS_SCRIPT: &str = include_str!("../shared/hooks.js");
 
 pub struct Options {
     pub program: PathBuf,
@@ -193,7 +193,7 @@ impl Engine {
             ("Runtime.addBinding", json!({ "name": "appTell", "executionContextName": WORLD }), None),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": PAGE_SCRIPT, "worldName": WORLD }), None),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": NEEDS_SCRIPT, "worldName": WORLD }), None),
-            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": GRAPHICS_SCRIPT }), None),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": HOOKS_SCRIPT }), None),
             ("Network.setBlockedURLs", json!({ "urls": blocked }), None),
             ("Emulation.setDeviceMetricsOverride", metrics(width, height, scale), None),
         ]

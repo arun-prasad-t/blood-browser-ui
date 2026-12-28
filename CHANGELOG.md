@@ -2,6 +2,15 @@
 
 The newest version comes first. The text of a version is also shown with its release.
 
+## 0.1.16 (28 December 2026)
+
+**Video**
+
+- Fast mode notices more video players and bot checks, such as those of the Internet Archive, Dailymotion and Vimeo, and moves to full mode for them. The same goes for music that starts when you press play.
+- A link that leads straight to a film or a sound plays it, where fast mode showed an empty page.
+- On Android, a video that you tapped plays by itself after the move to full mode.
+- On Linux, the package now asks for a missing part (`gstreamer1.0-plugins-bad`), without which many video sites didn't play.
+
 ## 0.1.15 (28 December 2026)
 
 **Blood comes first**

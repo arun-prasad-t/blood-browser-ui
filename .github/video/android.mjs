@@ -36,7 +36,7 @@ const pages = async () => {
 };
 const SITES = {
   'youtube-watch': 'https://www.youtube.com/watch?v=aqz-KE-bpKQ', 'youtube-home': 'https://m.youtube.com/', 'youtube-short': 'https://m.youtube.com/shorts/',
-  vimeo: 'https://vimeo.com/76979871', dailymotion: 'https://www.dailymotion.com/', twitch: 'https://www.twitch.tv/directory', archive: 'https://archive.org/details/BigBuckBunny_124',
+  vimeo: 'https://vimeo.com/76979871', dailymotion: 'https://www.dailymotion.com/video/x8m8t0o', direct: 'https://www.w3schools.com/html/mov_bbb.mp4', plyr: 'https://plyr.io/', cnn: 'https://www.cnn.com/videos', wikipedia: 'https://en.wikipedia.org/wiki/Kite', github: 'https://github.com/about', twitch: 'https://www.twitch.tv/directory', archive: 'https://archive.org/details/BigBuckBunny_124',
   ted: 'https://www.ted.com/talks/sir_ken_robinson_do_schools_kill_creativity', w3schools: 'https://www.w3schools.com/html/html5_video.asp', shaka: 'https://shaka-player-demo.appspot.com/demo/#autoplay=true;uilang=en',
   drm: 'https://bitmovin.com/demos/drm', tiktok: 'https://www.tiktok.com/', instagram: 'https://www.instagram.com/', facebook: 'https://www.facebook.com/watch/', bbc: 'https://www.bbc.com/news/videos', hlsjs: 'https://hlsjs.video-dev.org/demo/', netflix: 'https://www.netflix.com/', hotstar: 'https://www.hotstar.com/', spotify: 'https://open.spotify.com/', x: 'https://x.com/',
 };

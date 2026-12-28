@@ -1,6 +1,6 @@
 //! Everything kept between runs, as JSON files in one folder.
 
-use crate::{site_of, EngineKind, SearchEngine, SwitchReason};
+use crate::{address::is_media, site_of, EngineKind, SearchEngine, SwitchReason};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -168,6 +168,10 @@ impl Store {
 
     pub fn engine_for(&self, url: &str) -> EngineKind {
         if !url.starts_with("http://") && !url.starts_with("https://") {
+            return EngineKind::Full;
+        }
+        // Fast mode would only download it.
+        if is_media(url) {
             return EngineKind::Full;
         }
         let Some(site) = site_of(url) else { return self.settings.default_engine };
@@ -443,6 +447,9 @@ mod tests {
         let dir = temp("learned");
         let mut s = Store::open(&dir).unwrap();
         let (bank, film) = ("https://bank.example/login", "https://film.example/");
+        assert_eq!(s.engine_for("https://film.example/clip.MP4?from=mail#t=5"), EngineKind::Full);
+        assert_eq!(s.engine_for("https://film.example/clip.mp4/about"), EngineKind::Fast);
+        assert_eq!(s.engine_for("https://film.example/?file=clip.mp4"), EngineKind::Fast);
         s.learn(bank, SwitchReason::Password).unwrap();
         s.learn(film, SwitchReason::Media).unwrap();
         s.learn("https://down.example/", SwitchReason::Failed).unwrap();

@@ -90,6 +90,9 @@ class FullPage(
     private var desktop = false
     private var failed = false
 
+    /** The next page may play sound by itself, because it is there for a tap in fast mode. */
+    var playsAtOnce = false
+
     /** The address this view is on its way to. */
     private var pending = ""
         set(value) {
@@ -306,7 +309,8 @@ class FullPage(
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             silent()
-            if (Address.site(url) != site) view.settings.mediaPlaybackRequiresUserGesture = true
+            if (Address.site(url) != site) view.settings.mediaPlaybackRequiresUserGesture = !playsAtOnce
+            playsAtOnce = false
             site = Address.site(url)
             failed = false
             pending = url

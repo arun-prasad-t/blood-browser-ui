@@ -30,9 +30,14 @@ const OURS: &str = r#"<!doctype html><title>Loading</title><style>body{backgroun
         link.search, location.search, css(document.documentElement).filter.slice(0, 6)].join(' ');
     }, 1500)</script>"#;
 /// Pages that fast mode must leave by itself, and why. The address says what each is.
-const MOVES: [(&str, SwitchReason, &str); 6] = [
+const MOVES: [(&str, SwitchReason, &str); 10] = [
     ("password", SwitchReason::Password, "<input type=password>"),
     ("video", SwitchReason::Media, "<video controls width=300 height=200></video>"),
+    // Players that a look at the page's own elements doesn't find.
+    ("component", SwitchReason::Media, "<h1>Film</h1><div id=d></div><script>onload=()=>setTimeout(()=>{d.attachShadow({mode:'open'}).innerHTML='<p><video controls width=300 height=200>'},900)</script>"),
+    ("closed", SwitchReason::Media, "<h1>Film</h1><div id=d></div><script>let s=d.attachShadow({mode:'closed'});s.innerHTML='<video width=300 height=200>';setTimeout(()=>s.firstChild.play().catch(()=>{}),900)</script>"),
+    ("embed", SwitchReason::Media, "<h1>Film</h1><iframe allow='autoplay; encrypted-media' width=300 height=200 src=/data></iframe>"),
+    ("hidden-check", SwitchReason::Check, "<h1>One moment</h1><div style='height:65px'><input type=hidden name=cf-turnstile-response></div>"),
     ("check", SwitchReason::Check, "<h1>Are you a robot?</h1>"),
     ("graphics", SwitchReason::Graphics, "<canvas id=c width=400 height=300></canvas><script>c.getContext('webgl')</script>"),
     ("blank", SwitchReason::Blank, "<div></div>"),

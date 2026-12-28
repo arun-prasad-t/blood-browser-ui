@@ -87,6 +87,11 @@ class BrowserTest {
         "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
         "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
         "/basket" to "<title>Basket</title><h1>Basket</h1><video controls width=300 height=200 src=/none.mp4></video><script>document.title='Basket '+(/basket=1/.test(document.cookie)?'kept':'lost')</script>",
+        "/pick" to "<title>Pick page</title><style>a{display:block;height:100vh}</style><a href=/watch>Watch</a>",
+        "/watch" to """<title>Watch page</title><h1>Film</h1><div id=d></div><script>
+            document.getElementById('d').attachShadow({mode:'open'}).innerHTML='<div><video controls autoplay playsinline width=300 height=200 src=/red.webm></video></div>';
+            const v=document.getElementById('d').shadowRoot.querySelector('video');
+            if(!/blood/.test(navigator.userAgent))setInterval(()=>fetch('/state?'+[v.paused?'paused':'playing','page',v.currentTime.toFixed(1)]),300)</script>""",
         "/robot" to "<title>Robot page</title><h1>Are you a robot?</h1>",
         "/blank" to "<title>Blank page</title><div></div>",
         "/busy" to "<title>Busy page</title><h1>Busy</h1><script>if(/blood/.test(navigator.userAgent))setTimeout(()=>{for(;;);},500)</script>",
@@ -425,6 +430,27 @@ class BrowserTest {
             app.blood.forget()
             android.webkit.CookieManager.getInstance().removeAllCookies(null)
         }
+    }
+
+    @Test fun jb_aTappedVideoPlaysInFullModeWithoutAnotherTap() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        app.store.settings = app.store.settings.copy(defaultEngine = Engine.Fast)
+        asked.clear()
+        app.store.forgetEngine("127.0.0.1")
+        open("/pick")
+        until("The page is drawn in fast mode") { "/pick" in fromBlood && fast { it.pictureBytes > 0 } }
+        Thread.sleep(1500)
+        device.click(device.displayWidth / 2, device.displayHeight / 2)
+        page("Watch page")
+        assertTrue("Fast mode had the page first", "/watch" in fromBlood)
+        until("The film plays by itself") { film().first == "playing" && film().third > 0.5f }
+        app.store.forgetEngine("127.0.0.1")
+        // A film's own address needs no page around it, and fast mode would only download it.
+        fromBlood.clear()
+        open("/red.webm")
+        until("The film opens in full mode") { device.hasObject(By.clazz("android.webkit.WebView")) && "/red.webm" in requests }
+        assertTrue("/red.webm" !in fromBlood)
+        picture("film-alone")
     }
 
     @Test fun ja_linksToOtherSitesGoBackToFastMode() {

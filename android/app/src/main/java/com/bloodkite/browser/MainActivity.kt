@@ -921,6 +921,8 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App, Coll
             tab.state = null
         }
         tab.url = url
+        (tab.page as? FullPage)?.playsAtOnce = tab.playsAtOnce
+        tab.playsAtOnce = false
         tab.page?.load(url)
         tabs.save()
         if (tab === tabs.selected) show()
@@ -994,6 +996,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App, Coll
         tab.engine = Engine.Full
         tab.movedAt = SystemClock.elapsedRealtime()
         if (reason == SwitchReason.Password) tab.signingIn = true
+        tab.playsAtOnce = reason == SwitchReason.Media && tab.movedAt - ((tab.page as? FastPage)?.tappedAt ?: 0) < 20_000
         switched(tab, Engine.Full, null)
         if (tab !== tabs.selected) return
         // Going back would only lead here again when it is about a password.

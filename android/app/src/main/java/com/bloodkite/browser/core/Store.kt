@@ -71,7 +71,7 @@ class Store(private val dir: File, private val now: () -> Long = System::current
 
     // Engine choice
 
-    fun engineFor(url: String): Engine = siteChoice(url) ?: when {
+    fun engineFor(url: String): Engine = if (Address.isMedia(url)) Engine.Full else siteChoice(url) ?: when {
         !Address.isWeb(url) || Address.site(url)?.let { learned[it] }?.let(::holds) == true -> Engine.Full
         else -> settings.defaultEngine
     }

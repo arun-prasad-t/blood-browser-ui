@@ -10,24 +10,63 @@ concurrency:
   group: video-sites-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  control:
+  android:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 75
     env: { ANDROID_SERIAL: "localhost:5555" }
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v7
-        with: { name: test-apks, path: apks, run-id: 52221824226, github-token: "${{ github.token }}" }
+      - env: { GH_TOKEN: "${{ github.token }}", SHA: "${{ github.event.pull_request.head.sha }}" }
+        run: |
+          for i in $(seq 80); do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA" --jq '[.workflow_runs[]|select(.name=="Android")][0].id // empty')
+            [ -n "$run" ] && gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '.artifacts[].name' | grep -qx test-apks && break
+            sleep 30
+          done
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n test-apks -D dist
       - run: |
-          curl -fsSL -o chrome.zip https://storage.googleapis.com/chromium-browser-snapshots/Android_Arm64/1782726/chrome-android.zip
-          unzip -l chrome.zip | grep apk
-          unzip -q -j chrome.zip chrome-android/apks/SystemWebViewShell.apk -d shell || true
           sudo apt-get update -q >/dev/null; sudo apt-get install -yq adb >/dev/null
           bash android/start-android.sh 15
-          adb shell pm list packages | grep -iE "browser|webview"
-          adb install -r -g shell/SystemWebViewShell.apk || true
-          adb install -r -g "$(find apks -name app-debug.apk)"
-      - run: node .github/video/control.mjs shots
+          adb install -r -g "$(find dist -name app-debug.apk)"
+      - run: node .github/video/android.mjs shots
       - if: always()
         uses: actions/upload-artifact@v6
-        with: { name: video-control, path: shots }
+        with: { name: video-android, path: shots }
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - env: { GH_TOKEN: "${{ github.token }}", SHA: "${{ github.event.pull_request.head.sha }}" }
+        run: |
+          for i in $(seq 80); do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA" --jq '[.workflow_runs[]|select(.name=="Desktop")][0].id // empty')
+            [ -n "$run" ] && gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '.artifacts[].name' | grep -qx bloodkite-linux && break
+            sleep 30
+          done
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n bloodkite-linux -D dist
+      - run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq ./dist/bloodkite-linux-x64.deb xvfb openbox imagemagick xdotool libgl1-mesa-dri >/dev/null
+          gst-inspect-1.0 2>/dev/null | grep -cE "avdec_h264|vp9dec|opus" || true
+          mkdir -p shots
+          cat > one.sh <<'S'
+          openbox >/dev/null 2>&1 & sleep 1
+          H=$(mktemp -d); export XDG_DATA_HOME=$H/d XDG_CONFIG_HOME=$H/c XDG_CACHE_HOME=$H/k
+          timeout 45 bloodkite "$2" >"shots/$1.log" 2>&1 &
+          sleep 6; import -window root "shots/$1-1.png"; sleep 9; import -window root "shots/$1-2.png"
+          xdotool mousemove 680 430 click 1; sleep 8; import -window root "shots/$1-3.png"; sleep 5; import -window root "shots/$1-4.png"
+          S
+          while read name url; do echo "## $name"; xvfb-run -a -s "-screen 0 1360x860x24" sh one.sh $name "$url"; grep -vi libEGL shots/$name.log | tail -8; pkill -f bloodkite || true; done <<'S'
+          ted https://www.ted.com/talks/sir_ken_robinson_do_schools_kill_creativity
+          hlsjs https://hlsjs.video-dev.org/demo/
+          plyr https://plyr.io/
+          file https://test-videos.co.uk/bigbuckbunny/mp4-h264
+          archive https://archive.org/details/BigBuckBunny_124
+          vimeo https://vimeo.com/76979871
+          dailymotion https://www.dailymotion.com/video/x8m8t0o
+          youtube https://www.youtube.com/watch?v=aqz-KE-bpKQ
+          direct https://www.w3schools.com/html/mov_bbb.mp4
+          S
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: video-linux, path: shots }
