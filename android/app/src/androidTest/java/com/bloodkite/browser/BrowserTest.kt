@@ -583,6 +583,8 @@ class BrowserTest {
         assertTrue("The tab is still listed", device.wait(Until.gone(By.desc("Close Kept page")), 5000))
         // The list can be longer than the screen after the other tests.
         repeat(6) { if (!device.hasObject(By.text("Recently closed"))) device.swipe(device.displayWidth / 2, device.displayHeight * 6 / 10, device.displayWidth / 2, device.displayHeight / 5, 20) }
+        // A press on a list that still moves only stops it.
+        Thread.sleep(1000)
         find(By.text("Recently closed")).click()
         find(By.text("Kept page"))
         picture("closed")
