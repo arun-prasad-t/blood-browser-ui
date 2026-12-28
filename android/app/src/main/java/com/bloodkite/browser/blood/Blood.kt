@@ -31,6 +31,7 @@ class Blood(private val context: Context) {
     private val answers = HashMap<Int, (JSONObject?, String?) -> Unit>()
     private val sessions = HashMap<String, Listener>()
     private val program = File(context.applicationInfo.nativeLibraryDir, "libblood.so")
+    private val profiles = File(context.filesDir, "blood")
     private var run: Run? = null
     private var lastId = 0
 
@@ -56,7 +57,7 @@ class Blood(private val context: Context) {
         val script = "exec \"\$0\" \"\$@\" 3<&0 4>&1 >/dev/null </dev/null"
         val process = try {
             ProcessBuilder("/system/bin/sh", "-c", script, program.path, "--remote-debugging-pipe", "--no-startup-window",
-                "--process-per-page", "--proxy-server=${proxy.url}")
+                "--process-per-page", "--proxy-server=${proxy.url}", "--user-data-dir=${profile().path}")
                 .directory(context.filesDir).apply {
                     environment()["HOME"] = context.filesDir.path
                     environment()["XDG_CACHE_HOME"] = context.cacheDir.path
@@ -95,6 +96,15 @@ class Blood(private val context: Context) {
             writeText("<?xml version=\"1.0\"?><fontconfig><dir>$fonts</dir><dir>/system/fonts</dir><dir>/product/fonts</dir></fontconfig>")
         }
     }
+
+    /** Where the engine keeps the cookies and storage of ordinary tabs. Each time they are forgotten a new folder begins. */
+    private fun profile(): File {
+        val all = profiles.listFiles().orEmpty().sortedBy { it.name }
+        all.dropLast(1).forEach { it.deleteRecursively() }
+        return all.lastOrNull() ?: newProfile()
+    }
+
+    private fun newProfile() = File(profiles, "${System.currentTimeMillis()}").apply { mkdirs() }
 
     /** Messages are JSON, each ended by a zero byte. */
     private fun read(from: Run) {
@@ -203,6 +213,14 @@ class Blood(private val context: Context) {
         }.recoverCatching {
             File("/proc/$pid/statm").readText().split(' ')[1].toLong() * Os.sysconf(OsConstants._SC_PAGESIZE)
         }.getOrDefault(0)
+
+    /** Ends the engine and drops its cookies and storage. As it ends it may still write to the old folder, which goes for good at the next start. */
+    fun forget() {
+        val old = profiles.listFiles().orEmpty()
+        newProfile()
+        stop()
+        old.forEach { it.deleteRecursively() }
+    }
 
     fun stop() {
         run?.process?.destroy()

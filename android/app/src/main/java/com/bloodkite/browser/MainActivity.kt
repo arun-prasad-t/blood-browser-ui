@@ -43,6 +43,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -642,7 +643,11 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
 
     // Tabs
 
-    fun engineOf(tab: Tab): Engine = if (!blood.supported || Addons.isOwn(tab.url)) Engine.Full else tab.page?.engine ?: tab.engine ?: store.engineFor(tab.url)
+    /** Fast pages are pictures, which a screen reader can't read, so people who use one start in full mode. */
+    private fun engineFor(url: String): Engine =
+        if (store.siteChoice(url) == null && getSystemService(AccessibilityManager::class.java).isTouchExplorationEnabled) Engine.Full else store.engineFor(url)
+
+    fun engineOf(tab: Tab): Engine = if (!blood.supported || Addons.isOwn(tab.url)) Engine.Full else tab.page?.engine ?: tab.engine ?: engineFor(tab.url)
 
     fun newTab(private: Boolean) {
         if (private && !FullPage.privateTabsSupported()) {
@@ -893,7 +898,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         tab.failure = null
         tab.notice = null
         val own = addons.owner(url)
-        val engine = if (!blood.supported || own != null) Engine.Full else tab.engine ?: store.engineFor(url)
+        val engine = if (!blood.supported || own != null) Engine.Full else tab.engine ?: engineFor(url)
         // Private fast tabs need cookies of their own before the page is made.
         if (engine == Engine.Fast && tab.private && privateContext == null) {
             tab.url = url
@@ -931,7 +936,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
         if (engine == Engine.Fast) tab.signingIn = false
         if (always) store.rememberEngine(tab.url, engine) else {
             // "Back to ..." takes back an "Always" too, and what was learned.
-            if (store.engineFor(tab.url) != engine) Address.site(tab.url)?.let(store::forgetEngine)
+            if (engineFor(tab.url) != engine) Address.site(tab.url)?.let(store::forgetEngine)
         }
         switched(tab, engine, when {
             engine == Engine.Fast -> if (always) Notice.FastAlways else Notice.FastOnce
@@ -1071,7 +1076,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
                 tabs.save()
             }
             // A link or redirect can lead to a site that opens in full mode.
-            if (tab.page?.engine == Engine.Fast && tab.engine == null && Address.isWeb(url) && store.engineFor(url) == Engine.Full) return load(tab, url)
+            if (tab.page?.engine == Engine.Fast && tab.engine == null && Address.isWeb(url) && engineFor(url) == Engine.Full) return load(tab, url)
             if (current) show()
         }
 
@@ -1185,7 +1190,7 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
                     return true
                 }
                 val toFast = blood.supported && tab.page?.engine == Engine.Full && Address.site(url) != Address.site(tab.url) &&
-                    store.engineFor(url) == Engine.Fast && !staysFull(tab, url)
+                    engineFor(url) == Engine.Fast && !staysFull(tab, url)
                 if (toFast) main.post { load(tab, url) }
                 return toFast
             }
@@ -1527,8 +1532,8 @@ class MainActivity : Activity(), FullPageActivity, Reader.Host, Addons.App {
             tabs.forgetClosed()
         }
         if (files) WebView(this).apply { clearCache(true); destroy() }
-        // The engine keeps its cookies and files in memory. They go with it.
-        if (cookies || files) blood.stop()
+        // The engine keeps its files in memory. They go with it.
+        if (cookies) blood.forget() else if (files) blood.stop()
         if (cookies) {
             WebStorage.getInstance().deleteAllData()
             CookieManager.getInstance().removeAllCookies { done() }
