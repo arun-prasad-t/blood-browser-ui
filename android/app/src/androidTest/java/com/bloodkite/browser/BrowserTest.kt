@@ -321,6 +321,8 @@ class BrowserTest {
         assumeTrue("This WebView is too old for private tabs", FullPage.privateTabsSupported())
         open("/cookie")
         page("Cookie none")
+        // Until then the menu has Stop in its place.
+        until("The page finished loading") { onMain { top()?.progress == 100 } }
         menu("Reload")
         page("Cookie seen=yes")
         val before = app.store.history().size
