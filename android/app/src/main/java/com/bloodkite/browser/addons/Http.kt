@@ -1,8 +1,10 @@
 package com.bloodkite.browser.addons
 
 import android.util.Base64
+import android.webkit.WebResourceResponse
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -13,6 +15,22 @@ internal object Http {
     private const val LIMIT = 64_000_000
     private val own = setOf("accept-encoding", "host", "content-length")
     private val dropped = setOf("content-encoding", "content-length", "transfer-encoding", "set-cookie")
+
+    /** The answer from [url] for a page that asked for something else, or null if it isn't one that a page can get this way. */
+    fun open(url: String, headers: Map<String, String>, cookies: String?): WebResourceResponse? {
+        val connection = URL(url).openConnection() as? HttpURLConnection ?: return null
+        connection.connectTimeout = 20_000
+        connection.readTimeout = 60_000
+        for ((name, value) in headers) if (name.lowercase() !in own) connection.setRequestProperty(name, value)
+        cookies?.let { connection.setRequestProperty("Cookie", it) }
+        val status = connection.responseCode
+        if (status !in 200..299 && status < 400) return null
+        val type = connection.contentType.orEmpty()
+        val out = connection.headerFields.filterKeys { it != null && it.lowercase() !in dropped }.mapValues { it.value.joinToString(", ") }
+        val body = (if (status >= 400) connection.errorStream else connection.inputStream) ?: ByteArrayInputStream(ByteArray(0))
+        return WebResourceResponse(type.substringBefore(';').trim().ifEmpty { "application/octet-stream" }, Regex("charset=([\\w-]+)").find(type)?.groupValues?.get(1),
+            status, connection.responseMessage?.ifEmpty { null } ?: "OK", out, body)
+    }
 
     /** Off the main thread. [ask] is the action `fetch`. */
     fun load(ask: JSONObject): JSONObject {

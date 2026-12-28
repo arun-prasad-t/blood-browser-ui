@@ -72,6 +72,7 @@ class BrowserTest {
         "/kept" to "<title>Kept page</title><h1>Still here</h1>",
         "/ads" to "<title>Page with ads</title><h1>News</h1><script>addEventListener('load',()=>fetch('/loaded'))</script><script src='http://ADS/ad.js'></script>",
         "/addon" to "<title>Extension page</title><h1>Plain page</h1><script>document.documentElement.dataset.sees=typeof window.browser+' '+typeof window.bloodkiteChannel</script>",
+        "/stop" to "open", "/from" to "open", "/file" to "open", "/to" to "moved",
         "/files" to "<title>Files page</title><a href='/notes.bin' style='font-size:40px'>Get notes</a>",
         "/form" to """<title>Form page</title><style>input,button,a{font-size:24px;display:block;margin:16px 0;width:90%}</style><h1>Form</h1>
             <input id=i placeholder=Name oninput="fetch('/typed?'+encodeURIComponent(this.value))">
@@ -399,7 +400,7 @@ class BrowserTest {
         val ads = onMain { app.addons.adBlocker()!! }
         fun rules(change: String) {
             var answer = ""
-            onMain { app.addons.hear(ads.uuid, "popup", null, """{"e":"test","m":"declarativeNetRequest.updateDynamicRules","a":[$change]}""") { answer = it } }
+            onMain { app.addons.hear(ads.uuid, "popup", null, """{"e":"test","m":"declarativeNetRequest.updateDynamicRules","a":[$change]}""", null) { answer = it } }
             assertEquals("""{"v":null}""", answer)
         }
         rules("""{"addRules":[{"id":99,"action":{"type":"block"},"condition":{"urlFilter":"||$otherAddress:"}}]}""")
@@ -571,11 +572,15 @@ class BrowserTest {
         ZipOutputStream(file.outputStream()).use { zip ->
             mapOf(
                 "manifest.json" to """{"manifest_version":3,"name":"Test extension","version":"1.0","browser_specific_settings":{"gecko":{"id":"test@example.com"}},
+                    "permissions":["webRequest","webRequestBlocking"],"host_permissions":["http://127.0.0.1/*"],"web_accessible_resources":[{"resources":["page.css"],"matches":["<all_urls>"]}],
                     "background":{"scripts":["back.js"]},"content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["page.js"],"css":["page.css"]}]}""",
-                "back.js" to "browser.runtime.onMessage.addListener(async (text, sender) => text + ' ' + new URL(sender.tab.url).pathname);",
+                "back.js" to "browser.runtime.onMessage.addListener(async (text, sender) => text + ' ' + new URL(sender.tab.url).pathname);" +
+                    """browser.webRequest.onBeforeRequest.addListener(({url})=>({cancel:url.endsWith('/stop'),redirectUrl:url.endsWith('/from')?url.replace('from','to'):
+                    url.endsWith('/file')?browser.runtime.getURL('page.css'):undefined}),{urls:['http://127.0.0.1/*']},['blocking']);""",
                 "page.css" to "h1{color:rgb(1,2,3)}",
                 "page.js" to """(async()=>{const said=await browser.runtime.sendMessage('heard');const h=document.querySelector('h1');
-                    h.textContent='Changed page';fetch('/result?'+[said,getComputedStyle(h).color,document.documentElement.dataset.sees].join('|'))})()""",
+                    h.textContent='Changed page';const get=async p=>{try{const r=await fetch(p);return r.ok?(await r.text()).slice(-5):'none'}catch{return'none'}};
+                    fetch('/result?'+[said,getComputedStyle(h).color,document.documentElement.dataset.sees,await get('/stop'),await get('/from'),await get('/file')].join('|'))})()""",
             ).forEach { (name, text) -> zip.putNextEntry(ZipEntry(name)); zip.write(text.toByteArray()) }
         }
         val before = app.addons
@@ -585,7 +590,7 @@ class BrowserTest {
             asked.clear()
             open("/addon")
             until("The extension changed the page", 40) { asked.containsKey("/result") }
-            assertEquals("heard /addon|rgb(1, 2, 3)|undefined undefined", asked["/result"])
+            assertEquals("heard /addon|rgb(1, 2, 3)|undefined undefined|none|moved|2,3)}", asked["/result"]!!.trim())
             Thread.sleep(1000)
             picture("addon-${engine.name.lowercase()}")
         } finally {

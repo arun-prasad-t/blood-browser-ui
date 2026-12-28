@@ -94,16 +94,18 @@ class FullPage(
     private var pending = ""
         set(value) {
             field = value
+            pageUrl = value
             pageHost = Address.host(value).orEmpty()
         }
 
-    /** The host of [pending], for the threads that load things. */
+    /** [pending] and its host, for the threads that load things. */
+    @Volatile private var pageUrl = ""
     @Volatile private var pageHost = ""
 
     /** The site the view is on. */
     private var site: String? = null
 
-    private val channel = Channel(view) { from, text, respond -> addons.hear(from, "content", tab, text, respond) }
+    private val channel = Channel(view) { from, text, respond -> addons.hear(from, "content", tab, text, null, respond) }
 
     init {
         // Before anything else touches the view: a profile can't change once it is used.
@@ -163,7 +165,7 @@ class FullPage(
             WebViewCompat.addDocumentStartJavaScript(view, Media.SCRIPT, setOf("*"))
         }
         applySettings()
-        if (addon == null) renewAddons() else if (Channel.works) Channel.own(view, addon) { text, respond -> addons.hear(addon, "page", tab, text, respond) }
+        if (addon == null) renewAddons() else if (Channel.works) Channel.own(view, addon) { text, respond -> addons.hear(addon, "page", tab, text, null, respond) }
     }
 
     override fun runAddon(addon: String, world: String?, script: String) {
@@ -297,8 +299,9 @@ class FullPage(
         /** Runs on other threads, for every request. */
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             addons.serve(request.url, addon, "page")?.let { return it }
-            if (request.isForMainFrame || !addons.blocks(request.url.toString(), pageHost, profile != null)) return null
-            return Addons.blocked()
+            if (!request.isForMainFrame && addons.blocks(request.url.toString(), pageHost, profile != null)) return Addons.blocked()
+            if (addon != null) return null
+            return addons.judge(tab, profile != null, pageUrl, request) { view.loadUrl(it) }
         }
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {

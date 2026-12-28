@@ -95,6 +95,7 @@ impl Inner {
         let on = |name: &str| a[name].as_bool().unwrap_or(false);
         let reply = a["reply"].as_u64().unwrap_or(0);
         let addon = text("addon");
+        let tab = a["tab"].as_u64().unwrap_or(0);
         let host = &mut self.host;
         // How the answer to something that failed looks on this side.
         let result = || if a["error"].is_null() { Ok(a["value"].clone()) } else { Err(text("error").to_string()) };
@@ -120,10 +121,23 @@ impl Inner {
             "patterns" => return Ok(json!(devtools::blocked(&host.rules(), on("private"), text("page")))),
             "message" => {
                 let kind = kind_of(text("kind")).ok_or("Unknown sender")?;
-                host.message(addon, kind, a["tab"].as_u64(), text("text"), reply);
+                let tab = a["tab"].as_u64();
+                let frame = tab.and_then(|t| host.frame_of(t, a["context"].as_i64()?));
+                host.message_in(addon, kind, tab, frame, text("text"), reply);
             }
             "tabs" => host.set_tabs(from_value(a["tabs"].clone()).map_err(|e| e.to_string())?),
-            "tabGone" => host.tab_gone(a["tab"].as_u64().unwrap_or(0)),
+            "tabGone" => {
+                host.tab_gone(tab);
+                host.devtools_gone(tab);
+            }
+            // Pages in the Blood engine: commands to send before anything loads, and then what the engine says.
+            "devtoolsOpen" => return Ok(json!(host.devtools_open(tab, on("private")))),
+            "devtools" => host.devtools(tab, text("method"), &a["params"]),
+            // Pages in Android's own engine ask before they load something.
+            "request" => {
+                let headers = from_value(a["headers"].clone()).unwrap_or_default();
+                host.view_request(tab, on("private"), text("page"), text("url"), text("method"), headers, on("main"), reply);
+            }
             "popupGone" => host.popup_gone(addon),
             "backgroundGone" => host.background_gone(addon),
             "press" => host.press(addon),
@@ -175,6 +189,11 @@ mod tests {
         let said = ask(&b, "message", json!({ "addon": ads, "kind": "popup", "text": text, "reply": 3 }));
         assert!(said["actions"].as_array().unwrap().iter().any(|a| a["do"] == "reply" && a["reply"] == 3 && a["text"] == "{\"v\":null}"), "{said}");
         assert!(!b.blocks("https://doubleclick.net/ad.js", "news.test", false) && b.blocks("https://doubleclick.net/ad.js", "other.test", false));
+
+        // Nobody looks at requests, so pages in both engines go on by themselves.
+        assert_eq!(ask(&b, "devtoolsOpen", json!({ "tab": 7, "private": false }))["v"], json!([]));
+        let said = ask(&b, "request", json!({ "tab": 7, "page": "https://news.test/", "url": "https://news.test/a", "method": "GET", "headers": [["Accept", "*/*"]], "main": false, "reply": 4 }));
+        assert_eq!(said["actions"], json!([{ "do": "verdict", "reply": 4, "verdict": { "is": "go", "headers": null } }]));
 
         ask(&b, "enable", json!({ "addon": ads, "on": false }));
         assert!(!b.blocks("https://doubleclick.net/ad.js", "other.test", false));
