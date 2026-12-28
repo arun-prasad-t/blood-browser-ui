@@ -186,7 +186,8 @@ enum Page {
 enum Late {
     Event(Value),
     Message { from: String, sender: Value, data: Value, reply: u64 },
-    Connect { from: String, port: String, name: String, sender: Value },
+    /// `said` is what came through the port since.
+    Connect { from: String, port: String, name: String, sender: Value, said: Vec<Value> },
     /// A network request that waits for this extension.
     Request(u64),
 }
@@ -971,7 +972,12 @@ impl Host {
             match l {
                 Late::Event(e) => self.push_where(&e, |end| end.addon == uuid && end.kind == Kind::Background),
                 Late::Message { from, sender, data, reply } => self.send_message(&uuid, &from, sender, data, reply, None),
-                Late::Connect { from, port, name, sender } => self.open_port(&uuid, &from, port, name, sender, None),
+                Late::Connect { from, port, name, sender, said } => {
+                    self.open_port(&uuid, &from, port.clone(), name, sender, None);
+                    for data in said {
+                        self.send_through(&port, &from, data);
+                    }
+                }
                 Late::Request(id) => self.late_request(i, id),
             }
         }
@@ -1203,6 +1209,15 @@ impl Host {
         self.ports.insert(port.clone(), Port { addon: uuid.into(), from: from.into(), others: HashSet::new(), asked: asked.clone() });
         for e in asked {
             self.push(&e, json!({ "k": "connect", "port": port, "name": name, "sender": sender }));
+        }
+    }
+
+    fn send_through(&mut self, port: &str, end: &str, data: Value) {
+        let Some(p) = self.ports.get(port) else { return };
+        // Those who were asked but didn't accept yet may still do so.
+        let to: Vec<_> = if p.from == end { p.others.iter().chain(&p.asked).cloned().collect() } else if p.others.contains(end) { vec![p.from.clone()] } else { Vec::new() };
+        for e in to {
+            self.push(&e, json!({ "k": "port", "port": port, "data": data }));
         }
     }
 
@@ -1499,7 +1514,7 @@ impl Host {
                     self.open_port(&uuid, end, port, name, sender, Some((to, arg(2)["frame"].as_u64())));
                     return null();
                 }
-                let late = Late::Connect { from: end.into(), port, name, sender };
+                let late = Late::Connect { from: end.into(), port, name, sender, said: Vec::new() };
                 let now = if kind == Kind::Background { Some(late) } else { self.wake(i, vec![late]).pop() };
                 if let Some(Late::Connect { port, name, sender, .. }) = now {
                     self.open_port(&uuid, end, port, name, sender, None);
@@ -1516,16 +1531,26 @@ impl Host {
             }
             "port.send" => {
                 let id = arg(0).as_str().unwrap_or("").to_string();
-                let Some(p) = self.ports.get(&id) else { return null() };
-                // Those who were asked but didn't accept yet may still do so.
-                let to: Vec<_> = if p.from == end { p.others.iter().chain(&p.asked).cloned().collect() } else if p.others.contains(end) { vec![p.from.clone()] } else { Vec::new() };
-                for e in to {
-                    self.push(&e, json!({ "k": "port", "port": id, "data": arg(1) }));
+                if let Page::Starting(_, late) = &mut self.addons[i].page {
+                    for l in late {
+                        match l {
+                            Late::Connect { from, port, said, .. } if from == end && *port == id => {
+                                said.push(arg(1).clone());
+                                return null();
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+                self.send_through(&id, end, arg(1).clone());
                 return null();
             }
             "port.close" => {
-                self.leave_port(arg(0).as_str().unwrap_or(""), end);
+                let id = arg(0).as_str().unwrap_or("").to_string();
+                if let Page::Starting(_, late) = &mut self.addons[i].page {
+                    late.retain(|l| !matches!(l, Late::Connect { from, port, .. } if from == end && *port == id));
+                }
+                self.leave_port(&id, end);
                 return null();
             }
             "resource" => {
@@ -2275,6 +2300,21 @@ mod tests {
         r.host.background_gone(&u);
         r.collect();
         assert_eq!(r.replies[&asked], json!({ "v": null }));
+    }
+
+    #[test]
+    fn a_port_keeps_what_was_said_before_the_background_page_was_ready() {
+        let (mut r, u) = Rig::new("early");
+        r.call(&u, Kind::Content, Some(1), "c", "hello", json!(["https://a.site.test/", true]));
+        r.call(&u, Kind::Content, Some(1), "c", "port.open", json!(["c/1", "chat", null]));
+        r.call(&u, Kind::Content, Some(1), "c", "port.send", json!(["c/1", "one"]));
+        r.call(&u, Kind::Content, Some(1), "c", "port.send", json!(["c/1", "two"]));
+        r.call(&u, Kind::Content, Some(1), "c", "port.open", json!(["c/2", "closed", null]));
+        r.call(&u, Kind::Content, Some(1), "c", "port.close", json!(["c/2"]));
+        r.ready(&u);
+        let poll = r.call(&u, Kind::Background, None, "bg", "poll", json!([]));
+        let got: Vec<_> = r.replies[&poll]["v"].as_array().unwrap().iter().filter(|m| m["k"] != "event").map(|m| (m["k"].clone(), m["port"].clone(), m["data"].clone())).collect();
+        assert_eq!(got, [(json!("connect"), json!("c/1"), json!(null)), (json!("port"), json!("c/1"), json!("one")), (json!("port"), json!("c/1"), json!("two"))]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ The newest version comes first. The text of a version is also shown with its rel
 - Your basket and other cookies go along when a site moves to full mode for the first time.
 - Blood 0.1.10. On Android it now keeps its cookies when you close the app.
 - On Android, pages open in full mode when a screen reader is on.
+- Extensions no longer lose what a page tells them while they are still starting.
 
 ## 0.1.14
 
