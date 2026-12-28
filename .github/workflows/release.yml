@@ -1,0 +1,71 @@
+# Builds and tests every app, then publishes them as a release on GitHub.
+#
+# The version stands in Cargo.toml and its notes in CHANGELOG.md. Start this from the Actions page
+# ("Run workflow" on main), or push a tag such as v0.1.12.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - id: version
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          tag=v$(sh .github/release/version.sh)
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Releases are made from main, and this commit isn't on it."; exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $tag."; exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" != tag ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag exists. Raise the version in Cargo.toml first."; exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::$tag is already released. Raise the version in Cargo.toml first."; exit 1
+          fi
+          sh .github/release/notes.sh "${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: check
+    uses: ./.github/workflows/desktop.yml
+
+  android:
+    needs: check
+    uses: ./.github/workflows/android.yml
+
+  publish:
+    needs: [check, desktop, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with: { pattern: bloodkite-*, path: built }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          mkdir files
+          cp built/bloodkite-android/app-release.apk files/bloodkite-android.apk
+          cp built/bloodkite-linux/bloodkite-linux-x64.deb built/bloodkite-linux/bloodkite-linux-x64.tar.gz \
+             built/bloodkite-macos/bloodkite-macos.zip built/bloodkite-windows/bloodkite-windows-x64.zip files/
+          (cd files && sha256sum bloodkite-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          sh .github/release/notes.sh "${TAG#v}" > notes.md
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Bloodkite ${TAG#v}" --notes-file notes.md files/*
