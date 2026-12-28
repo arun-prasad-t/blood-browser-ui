@@ -1,7 +1,7 @@
 name: Android
 on:
   push:
-    paths: ["android/**", "crates/core/data/**", ".github/workflows/android.yml"]
+    paths: ["android/**", "crates/android/**", "crates/extensions/**", "extensions/**", ".github/workflows/android.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -68,6 +68,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: Swatinem/rust-cache@v2
+      - name: Build what runs extensions
+        run: ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME android/native.sh android/app/src/main/jniLibs
       - uses: gradle/actions/setup-gradle@v5
       - name: Build, unit tests and lint
         working-directory: android
@@ -130,7 +133,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        android: [9, 12, 13, 15]
+        include:
+          - android: 9
+          - android: 12
+          - android: 13
+          - android: 15
+          # With the WebView that phones have today, which can run scripts of extensions.
+          - android: 15
+            webview: 1782726
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
@@ -141,10 +151,15 @@ jobs:
         run: |
           sudo apt-get update -q >/dev/null
           sudo apt-get install -yq adb >/dev/null
-          bash android/start-android.sh ${{ matrix.android }}
+          if [ -n "${{ matrix.webview }}" ]; then
+            curl -fsSL -o chrome.zip https://storage.googleapis.com/chromium-browser-snapshots/Android_Arm64/${{ matrix.webview }}/chrome-android.zip
+            unzip -q -j chrome.zip chrome-android/apks/SystemWebView.apk -d webview
+            rm chrome.zip
+          fi
+          bash android/start-android.sh ${{ matrix.android }} ${{ matrix.webview && 'webview/SystemWebView.apk' }}
       - run: bash android/emulator-test.sh apks shots
       - if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: arm-${{ matrix.android }}
+          name: arm-${{ matrix.android }}${{ matrix.webview && '-new-webview' }}
           path: shots

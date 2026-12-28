@@ -13,12 +13,12 @@ import java.util.concurrent.Executors
 
 /**
  * The only way out for the Blood engine. Android has no `/etc/resolv.conf`, so the engine can't look up names
- * itself; this looks them up the way every other app does, VPN and private DNS included, and drops connections
- * to blocked hosts. HTTPS stays encrypted end to end: only the host name is visible here.
+ * itself; this looks them up the way every other app does, VPN and private DNS included.
+ * HTTPS stays encrypted end to end: only the host name is visible here.
  *
  * It listens on the loopback address, which other apps can reach too, so each run has its own password.
  */
-class FilterProxy(private val blocks: (String) -> Boolean) : Closeable {
+class Proxy : Closeable {
     private val server = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
     private val password = ByteArray(24).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
     private val expected = "Basic " + Base64.getEncoder().encodeToString("app:$password".toByteArray())
@@ -57,7 +57,6 @@ class FilterProxy(private val blocks: (String) -> Boolean) : Closeable {
         val port = authority.substringAfterLast(']').substringAfter(':', "80").toIntOrNull() ?: return client.reply("400 Bad Request")
         val host = if (authority.startsWith("[")) authority.substringBefore(']') + "]" else authority.substringBefore(':')
         if (host.isEmpty()) return client.reply("400 Bad Request")
-        if (blocks(host)) return client.reply("403 Blocked")
 
         val upstream = try {
             connect(host, port)

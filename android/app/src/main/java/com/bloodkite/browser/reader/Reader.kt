@@ -18,8 +18,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.WebViewCompat
 import com.bloodkite.browser.R
+import com.bloodkite.browser.addons.Addons
 import com.bloodkite.browser.core.Address
-import com.bloodkite.browser.core.Blocklist
 import com.bloodkite.browser.core.Store
 import com.bloodkite.browser.page.isMetered
 import com.bloodkite.browser.ui.Kit
@@ -31,7 +31,7 @@ class Reader(
     private val activity: Activity,
     private val article: Article,
     private val store: Store,
-    private val blocklist: Blocklist,
+    private val addons: Addons,
     /** Keeps the pictures of a private tab away from ordinary cookies. */
     private val profile: String?,
     private val on: Host,
@@ -169,8 +169,8 @@ class Reader(
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                if (!store.settings.blockAds || !blocklist.blocks(request.url.host ?: return null)) return null
-                return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                if (!addons.blocks(request.url.toString(), Address.host(article.url).orEmpty(), profile != null)) return null
+                return Addons.blocked()
             }
 
             override fun onPageFinished(view: WebView, url: String) {

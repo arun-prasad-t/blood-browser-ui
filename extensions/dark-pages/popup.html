@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Popup</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { width: 260px; margin: 0; padding: 16px; box-sizing: border-box; font: 15px/1.4 system-ui, sans-serif; color: light-dark(#241a23, #f1eaf0); background: light-dark(#fcfbfd, #2a212a); }
+  p { margin: 0 0 12px; overflow-wrap: anywhere; }
+  label { display: flex; gap: 10px; align-items: center; min-height: 32px; cursor: pointer; }
+  input[type=checkbox] { width: 20px; height: 20px; margin: 0; accent-color: #8e1231; }
+  small { display: block; margin-top: 10px; font-size: 13px; color: light-dark(#5f545e, #bdb0bb); }
+</style>
+<p id="site"></p>
+<label><input type="checkbox" id="on"> Make this site dark</label>
+<script src="popup.js"></script>

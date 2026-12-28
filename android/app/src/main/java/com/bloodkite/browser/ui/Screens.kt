@@ -3,17 +3,20 @@ package com.bloodkite.browser.ui
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.res.ColorStateList
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.format.DateUtils
 import android.text.format.Formatter
 import android.text.style.StyleSpan
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -21,6 +24,8 @@ import android.widget.Switch
 import com.bloodkite.browser.MainActivity
 import com.bloodkite.browser.R
 import com.bloodkite.browser.Tab
+import com.bloodkite.browser.addons.Addon
+import com.bloodkite.browser.addons.Channel
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.core.SearchEngine
@@ -195,6 +200,10 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         entry(R.drawable.ic_bookmark, "Bookmarks") { on.openScreen { bookmarks() } }
         entry(R.drawable.ic_history, "History") { on.openScreen { history("") } }
         entry(R.drawable.ic_download, "Downloads") { on.openScreen { downloads() } }
+        // Those with something to press come first. Without any, the list of all is more use.
+        entry(R.drawable.ic_puzzle, "Extensions", kit.icon(R.drawable.ic_chevron_right)) {
+            if (useful(tab).isEmpty()) on.openScreen { addons() } else on.openSheet { addonMenu(tab) }
+        }
         if (web) {
             entry(R.drawable.ic_search, "Find on this page") { on.startFind() }
             if (on.blood.supported) {
@@ -393,6 +402,117 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         return screen("Downloads", scroll(list))
     }
 
+    // Extensions
+
+    private fun useful(tab: Tab) = on.addons.list().filter { it.enabled && (it.private || !tab.private) && (it.button || it.menu.isNotEmpty()) }
+
+    /** Its own icon, or a common one if it is of a kind that Android can't draw. */
+    private fun icon(addon: Addon, size: Int): View {
+        val known = when (addon.id) {
+            "ad-blocker@bloodkite" -> R.drawable.addon_ad_blocker
+            "dark-pages@bloodkite" -> R.drawable.addon_dark_pages
+            "cookie-notices@bloodkite" -> R.drawable.addon_cookie_notices
+            "clean-links@bloodkite" -> R.drawable.addon_clean_links
+            "video-speed@bloodkite" -> R.drawable.addon_video_speed
+            else -> 0
+        }
+        val picture = ImageView(on).apply {
+            layoutParams = LinearLayout.LayoutParams(kit.dp(size), kit.dp(size))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        if (known != 0) return picture.apply { setImageResource(known) }
+        val bitmap = addon.icon?.let { icon ->
+            runCatching {
+                if (icon.startsWith("data:")) Base64.decode(icon.substringAfter(','), Base64.DEFAULT).let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                else BitmapFactory.decodeFile("${addon.root}/${icon.trimStart('/')}")
+            }.getOrNull()
+        } ?: return kit.icon(R.drawable.ic_puzzle, size)
+        return picture.apply { setImageBitmap(bitmap) }
+    }
+
+    /** What the extensions that run here offer for this page. */
+    fun addonMenu(tab: Tab): View = scroll(kit.column().apply {
+        useful(tab).forEach { addon ->
+            val item = kit.item(icon(addon, 28), addon.name, end = if (addon.badge.isEmpty()) null else kit.text(addon.badge, 14f, colors.accent, 700).apply { layoutParams = wrap() },
+                height = 56, click = if (addon.button) ({ on.closeOverlay(); on.pressAddon(addon) }) else null)
+            addView(item.apply { setPadding(kit.dp(20), 0, kit.dp(20), 0) })
+            addon.menu.filter { it.enabled }.forEach { choice ->
+                addView(kit.item(null, choice.title, height = 48) { on.closeOverlay(); on.addons.pressMenu(addon, choice) }.apply { setPadding(kit.dp(62), 0, kit.dp(20), 0) })
+            }
+        }
+        entry(R.drawable.ic_puzzle, "All extensions", kit.icon(R.drawable.ic_chevron_right)) { on.openScreen { addons() } }
+    })
+
+    /** The pop-up of an extension, under its name. */
+    fun popup(name: String, page: View): View {
+        val size = page.layoutParams ?: ViewGroup.LayoutParams(kit.dp(320), kit.dp(200))
+        // Most pages have a padding of 16, which puts their text under the name.
+        page.layoutParams = LinearLayout.LayoutParams(size.width, size.height).apply { marginStart = kit.dp(4) }
+        return kit.column(kit.row(kit.heading(name).weight(1f), kit.iconButton(R.drawable.ic_x, "Close", 20) { on.closeOverlay() })
+            .apply { setPadding(kit.dp(20), 0, kit.dp(8), kit.dp(8)) }.fill(), page)
+    }
+
+    fun addons(): View {
+        val list = body()
+        val (ours, others) = on.addons.list().partition { it.ours }
+        fun row(addon: Addon) {
+            val switch = Switch(on).apply {
+                isChecked = addon.enabled
+                contentDescription = "Use ${addon.name}"
+                thumbTintList = ColorStateList.valueOf(if (addon.enabled) colors.accent else colors.quiet)
+                setOnCheckedChangeListener { _, now -> on.addons.enable(addon, now); on.refreshOverlay() }
+            }
+            list.addView(kit.line())
+            list.addView(kit.item(icon(addon, 36), addon.name, if (addon.enabled) addon.description else "Off. ${addon.description}", switch, 76) { on.openScreen { addon(addon.uuid) } })
+        }
+        val old = when {
+            !on.addons.works -> "Extensions can’t run on this phone."
+            !Channel.works -> "Update Android System WebView in the Play Store. With the version on this phone, extensions can only block things from loading."
+            !Channel.worlds -> "Update Android System WebView in the Play Store. With the version on this phone, extensions can’t change pages in full mode, only block things from loading."
+            else -> null
+        }
+        list.addView(kit.text("Extensions change how pages look and work. Open pages follow when you reload them.", 15f, colors.quiet).margins(top = 4))
+        if (old != null) list.addView(kit.text(old, 15f, weight = 600).margins(top = 12))
+        list.addView(kit.heading("Made by us").margins(top = 24, bottom = 8))
+        ours.forEach(::row)
+        list.addView(kit.heading("Made by others").margins(top = 24, bottom = 8))
+        others.forEach(::row)
+        if (others.isEmpty()) list.addView(kit.text("None yet. Any developer can make one, in the same format as for Firefox and Chrome.", 15f, colors.quiet))
+        list.addView(kit.button("Add from a file", icon = R.drawable.ic_plus) { on.chooseAddon() }.margins(top = 16))
+        list.addView(kit.button("How to make one") { on.closeOverlay(); on.openGuide() }.margins(top = 10))
+        return screen("Extensions", scroll(list))
+    }
+
+    /** One extension, with everything that can be changed about it. */
+    fun addon(uuid: String): View {
+        val addon = on.addons.list().find { it.uuid == uuid } ?: return addons()
+        val list = body()
+        list.addView(kit.text(addon.description, 16f).margins(top = 8, bottom = 16))
+        fun toggle(title: String, detail: String, value: Boolean, set: (Boolean) -> Unit) {
+            val switch = Switch(on).apply {
+                isChecked = value
+                contentDescription = title
+                thumbTintList = ColorStateList.valueOf(if (value) colors.accent else colors.quiet)
+                setOnCheckedChangeListener { _, now -> set(now); on.refreshOverlay() }
+            }
+            list.addView(kit.line())
+            list.addView(kit.item(null, title, detail, switch, 72) { switch.toggle() })
+        }
+        toggle("Use it", if (addon.enabled) "On" else "Off", addon.enabled) { on.addons.enable(addon, it) }
+        toggle("Use it in private tabs too", if (addon.ours) "It keeps no notes on the pages you visit." else "It could keep notes on the pages you visit.", addon.private) { on.addons.allowPrivate(addon, it) }
+        if (addon.enabled && addon.options != null) {
+            list.addView(kit.line())
+            list.addView(kit.item(null, "Options", end = kit.icon(R.drawable.ic_chevron_right)) { on.openOptions(addon.options) })
+        }
+        list.addView(kit.line())
+        if (!addon.ours) {
+            if (addon.can.isNotEmpty()) list.addView(kit.text("It can:\n" + addon.can.joinToString("\n") { "•  $it" }, 15f, colors.quiet).margins(top = 16))
+            list.addView(kit.text("Version ${addon.release}. We didn’t make it and haven’t checked it.", 15f, colors.quiet).margins(top = 16, bottom = 16))
+            list.addView(kit.button("Remove") { on.addons.remove(addon); on.closeOverlay() })
+        }
+        return screen(addon.name, scroll(list))
+    }
+
     // Settings
 
     fun settings(): View {
@@ -431,7 +551,9 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         section("Browsing")
         choice("Search with", s.search, SearchEngine.entries, { it.label }) { change { copy(search = it) } }
         toggle("Suggest searches while typing", "Sends what you type to DuckDuckGo. Never in private tabs.", s.searchSuggestions) { change { copy(searchSuggestions = it) } }
-        toggle("Block ads and trackers", "Some sites may ask you to turn this off.", s.blockAds) { change { copy(blockAds = it) } }
+        on.addons.adBlocker()?.let { ads ->
+            toggle("Block ads and trackers", "One of our extensions. You can turn it off for single sites there.", ads.enabled) { on.addons.enable(ads, it) }
+        }
         choice("Theme", s.theme, Theme.entries, { it.label }) { change { copy(theme = it) } }
         list.addView(kit.line())
         val percent = kit.text("${s.textPercent}%", 16f)

@@ -19,8 +19,35 @@ pub struct Options {
     /// Cookies and local storage of normal pages are kept here.
     pub profile: PathBuf,
     pub downloads: PathBuf,
+}
+
+/// What a page starts with.
+#[derive(Clone, Default)]
+pub struct Setup {
+    pub url: String,
+    pub private: bool,
+    /// Size in CSS pixels, and device pixels for each of them.
+    pub size: (u32, u32, f64),
     /// URL patterns that are never requested, such as `*://*.ads.example/*`.
     pub blocked: Vec<String>,
+    /// Functions that hand text to the app, each with the name of the isolated world that has it.
+    /// What they get arrives as [`Event::Said`].
+    pub bindings: Vec<(String, String)>,
+    /// Scripts for every frame, with the isolated world they run in, or `None` for the page's own.
+    pub scripts: Vec<(Option<String>, String)>,
+}
+
+/// Runs scripts in pages from anywhere, for as long as the program lives.
+#[derive(Clone)]
+pub struct Remote(Arc<Mutex<Shared>>);
+
+impl Remote {
+    /// Runs a script in the context that an [`Event::Said`] came from.
+    pub fn run_in(&self, page: PageId, context: i64, script: &str) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.page_send(page, "Runtime.evaluate", json!({ "expression": script, "contextId": context }), None);
+        s.capture(page);
+    }
 }
 
 /// Handle to the running program. Dropping it ends the program and all its pages.
@@ -40,6 +67,8 @@ enum Pending {
     Pointer(PageId, f64, f64),
     Find(PageId),
     Copy,
+    /// A world for a script, if the page has none with that name yet.
+    World(PageId, String),
 }
 
 #[derive(Default)]
@@ -49,6 +78,8 @@ struct Page {
     session: String,
     /// The isolated world of the top frame, where `page.js` lives.
     world: Option<i64>,
+    /// Other isolated worlds of the top frame, by name.
+    worlds: HashMap<String, i64>,
     main_frame: String,
     /// Sent once the page is attached.
     waiting: Vec<(&'static str, Value, Option<Pending>)>,
@@ -76,7 +107,6 @@ struct Shared {
     private_context: Option<String>,
     downloads: HashMap<String, Download>,
     download_dir: PathBuf,
-    blocked: Vec<String>,
     events: mpsc::Sender<Event>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -102,7 +132,6 @@ impl Engine {
             private_context: None,
             downloads: HashMap::new(),
             download_dir: options.downloads,
-            blocked: options.blocked,
             events,
             wake: Arc::new(wake),
         }));
@@ -125,7 +154,8 @@ impl Engine {
     }
 
     /// Opens a page that starts visible. Private pages share one store, which is dropped with the last of them.
-    pub fn open(&self, url: &str, private: bool, width: u32, height: u32, scale: f64) -> PageId {
+    pub fn open(&self, setup: Setup) -> PageId {
+        let Setup { url, private, size: (width, height, scale), blocked, bindings, scripts } = setup;
         let mut s = self.lock();
         s.next_page += 1;
         let id = s.next_page;
@@ -137,12 +167,22 @@ impl Engine {
             ("Inspector.enable", json!({}), None),
             ("Runtime.addBinding", json!({ "name": "appTell", "executionContextName": WORLD }), None),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": PAGE_SCRIPT, "worldName": WORLD }), None),
-            ("Network.setBlockedURLs", json!({ "urls": s.blocked }), None),
+            ("Network.setBlockedURLs", json!({ "urls": blocked }), None),
             ("Emulation.setDeviceMetricsOverride", metrics(width, height, scale), None),
-            ("Page.navigate", json!({ "url": url }), Some(Pending::Navigate(id, url.into()))),
-            ("Page.startScreencast", json!({ "format": "png" }), None),
         ];
-        page.url = url.into();
+        for (name, world) in bindings {
+            page.waiting.push(("Runtime.addBinding", json!({ "name": name, "executionContextName": world }), None));
+        }
+        for (world, source) in scripts {
+            let mut params = json!({ "source": source });
+            if let Some(world) = world {
+                params["worldName"] = world.into();
+            }
+            page.waiting.push(("Page.addScriptToEvaluateOnNewDocument", params, None));
+        }
+        page.waiting.push(("Page.navigate", json!({ "url": url }), Some(Pending::Navigate(id, url.clone()))));
+        page.waiting.push(("Page.startScreencast", json!({ "format": "png" }), None));
+        page.url = url;
         s.pages.insert(id, page);
         if !private {
             s.create_target(id, None);
@@ -174,6 +214,31 @@ impl Engine {
 
     pub fn navigate(&self, page: PageId, url: &str) {
         self.lock().page_send(page, "Page.navigate", json!({ "url": url }), Some(Pending::Navigate(page, url.into())));
+    }
+
+    pub fn remote(&self) -> Remote {
+        Remote(Arc::clone(&self.shared))
+    }
+
+    /// Replaces the URL patterns that the page never requests.
+    pub fn block(&self, page: PageId, patterns: &[String]) {
+        self.lock().page_send(page, "Network.setBlockedURLs", json!({ "urls": patterns }), None);
+    }
+
+    /// Runs a script in the top frame, in an isolated world or in the page's own.
+    pub fn run(&self, page: PageId, world: Option<&str>, script: &str) {
+        let mut s = self.lock();
+        let Some(p) = s.pages.get(&page) else { return };
+        let mut params = json!({ "expression": script });
+        if let Some(world) = world {
+            let Some(context) = p.worlds.get(world) else {
+                let make = json!({ "frameId": p.main_frame, "worldName": world });
+                return s.page_send(page, "Page.createIsolatedWorld", make, Some(Pending::World(page, script.into())));
+            };
+            params["contextId"] = (*context).into();
+        }
+        s.page_send(page, "Runtime.evaluate", params, None);
+        s.capture(page);
     }
 
     pub fn reload(&self, page: PageId) {
@@ -519,6 +584,12 @@ impl Shared {
                 let number = |name: &str| value[name].as_u64().unwrap_or(0) as u32;
                 self.emit(Event::Found { page, current: number("current"), total: number("total") });
             }
+            Pending::World(id, script) => {
+                if let Some(context) = result["executionContextId"].as_i64() {
+                    self.page_send(id, "Runtime.evaluate", json!({ "expression": script, "contextId": context }), None);
+                    self.capture(id);
+                }
+            }
             Pending::Copy => {
                 let copied = text(&result["result"]["value"]);
                 if !copied.is_empty() {
@@ -566,14 +637,30 @@ impl Shared {
             }
             "Runtime.executionContextCreated" => {
                 let context = &params["context"];
-                if context["name"] == WORLD && context["auxData"]["frameId"] == *page.main_frame {
-                    page.world = context["id"].as_i64();
+                if context["auxData"]["frameId"] == *page.main_frame {
+                    if context["name"] == WORLD {
+                        page.world = context["id"].as_i64();
+                    } else if let (Some(name), Some(id), false) = (context["name"].as_str(), context["id"].as_i64(), context["auxData"]["isDefault"] == true) {
+                        page.worlds.insert(name.into(), id);
+                    }
                 }
             }
-            "Runtime.executionContextDestroyed" if params["executionContextId"].as_i64() == page.world => page.world = None,
+            "Runtime.executionContextDestroyed" => {
+                let gone = params["executionContextId"].as_i64();
+                if gone == page.world {
+                    page.world = None;
+                }
+                page.worlds.retain(|_, id| Some(*id) != gone);
+            }
+            "Runtime.executionContextsCleared" => page.worlds.clear(),
             "Runtime.bindingCalled" if params["name"] == "appTell" => {
                 let payload = params["payload"].as_str().and_then(|p| serde_json::from_str::<Value>(p).ok())?;
                 self.told(id, &payload);
+            }
+            "Runtime.bindingCalled" => {
+                if let Some(context) = params["executionContextId"].as_i64() {
+                    self.emit(Event::Said { page: id, binding: text(&params["name"]), context, text: text(&params["payload"]) });
+                }
             }
             "Page.screencastFrame" => {
                 let skip = page.capturing || !page.visible;

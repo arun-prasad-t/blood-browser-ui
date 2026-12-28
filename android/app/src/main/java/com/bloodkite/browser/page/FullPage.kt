@@ -31,13 +31,13 @@ import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.bloodkite.browser.addons.Addons
+import com.bloodkite.browser.addons.Channel
 import com.bloodkite.browser.core.Address
-import com.bloodkite.browser.core.Blocklist
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.core.Settings
 import org.json.JSONObject
 import org.json.JSONTokener
-import java.io.ByteArrayInputStream
 
 /** Things only the activity can do for a full page. */
 interface FullPageActivity {
@@ -72,7 +72,10 @@ class FullPage(
     private val host: PageHost,
     private val on: FullPageActivity,
     private val settings: () -> Settings,
-    private val blocklist: Blocklist,
+    private val addons: Addons,
+    private val tab: Long,
+    /** The extension whose own pages this shows, which get its rights. Web pages must not open in here. */
+    val addon: String?,
     /** Name of the profile that holds a private tab's cookies and storage, or null for the ordinary one. */
     private val profile: String?,
 ) : Page {
@@ -85,12 +88,22 @@ class FullPage(
     override val playing get() = media?.playing == true
     private val phoneAgent: String
     private var desktop = false
-    private var blockAds = settings().blockAds
     private var failed = false
 
     /** The address this view is on its way to. */
     private var pending = ""
+        set(value) {
+            field = value
+            pageHost = Address.host(value).orEmpty()
+        }
+
+    /** The host of [pending], for the threads that load things. */
+    @Volatile private var pageHost = ""
+
+    /** The site the view is on. */
     private var site: String? = null
+
+    private val channel = Channel(view) { from, text, respond -> addons.hear(from, "content", tab, text, respond) }
 
     init {
         // Before anything else touches the view: a profile can't change once it is used.
@@ -150,7 +163,19 @@ class FullPage(
             WebViewCompat.addDocumentStartJavaScript(view, Media.SCRIPT, setOf("*"))
         }
         applySettings()
+        if (addon == null) renewAddons() else if (Channel.works) Channel.own(view, addon) { text, respond -> addons.hear(addon, "page", tab, text, respond) }
     }
+
+    override fun runAddon(addon: String, world: String?, script: String) {
+        if (this.addon == null) channel.run(addon, world, script)
+    }
+
+    override fun renewAddons() {
+        if (addon == null) channel.use(addons.setup(profile != null))
+    }
+
+    // Each request asks for the rules as they are.
+    override fun rulesChanged() = Unit
 
     private fun heard(said: JSONObject, from: JavaScriptReplyProxy) {
         if (said.has("full")) return on.onFullScreenShape(said.optString("full") == "wide")
@@ -234,7 +259,6 @@ class FullPage(
 
     override fun applySettings() {
         val s = settings()
-        blockAds = s.blockAds
         view.settings.textZoom = s.textPercent
         view.settings.blockNetworkImage = s.imagesOnWifiOnly && on.activity.isMetered()
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
@@ -244,6 +268,7 @@ class FullPage(
     }
 
     override fun destroy() {
+        addons.pageGone(tab)
         (view.parent as? ViewGroup)?.removeView(view)
         silent()
         view.stopLoading()
@@ -269,10 +294,11 @@ class FullPage(
                 host.takesOver(it, request.hasGesture() || request.isRedirect)
             }
 
-        /** Runs on another thread for every request, so it only reads two fields and a set that never changes. */
+        /** Runs on other threads, for every request. */
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-            if (!blockAds || request.isForMainFrame || !blocklist.blocks(request.url.host ?: return null)) return null
-            return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+            addons.serve(request.url, addon, "page")?.let { return it }
+            if (request.isForMainFrame || !addons.blocks(request.url.toString(), pageHost, profile != null)) return null
+            return Addons.blocked()
         }
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {

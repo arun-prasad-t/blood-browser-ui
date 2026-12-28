@@ -1,0 +1,8 @@
+/* Places that hold nothing but ads. Sites where the person allows ads get the attribute from show.js. */
+:root:not([data-ads-allowed]) :is(
+  .adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [data-google-query-id],
+  iframe[src*="doubleclick.net"], iframe[src*="googlesyndication.com"], a[href*="googleadservices.com"],
+  amp-ad, amp-embed[type="taboola"], [id^="taboola-"], .trc_related_container, .OUTBRAIN,
+  .ad-banner, .ad-container, .ad-slot, .ad-wrapper, .ad-placeholder, .ad-leaderboard, .ads-container, .advertisement,
+  [aria-label="Advertisement"], [data-ad-slot], [data-ad-unit]
+) { display: none !important; }

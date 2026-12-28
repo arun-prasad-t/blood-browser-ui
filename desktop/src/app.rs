@@ -1,6 +1,7 @@
 //! The browser itself: tabs, navigation, modes, sleep. The `ui` modules draw it.
 
 use crate::{
+    addons::{self, Addons},
     fast::{self, Fast},
     full::{self, Events, FullEvent, TabId},
     memory::{Meter, Sample},
@@ -26,6 +27,7 @@ pub enum Sheet {
     History,
     Downloads,
     Settings,
+    Addons,
 }
 
 /// What the person asked for while a frame was drawn. Runs after it.
@@ -45,10 +47,12 @@ pub enum Do {
     UndoMode,
     Retry,
     StopLoading,
-    RestartFast,
     ClearHistory,
     ClearSiteData,
     SaveSettings,
+    PressAddon(String),
+    PressAddonMenu(String, serde_json::Value),
+    AnswerAddon(bool),
 }
 
 #[derive(Default)]
@@ -90,6 +94,12 @@ pub struct App {
     next_id: TabId,
     closed: Vec<SavedTab>,
     context: WebContext,
+    pub addons: Addons,
+    /// The list of add-ons next to the page.
+    pub addon_menu: bool,
+    /// Typed into the field for adding one.
+    pub addon_path: String,
+    pub popup_area: Option<Rect>,
     events: Events,
     inbox: mpsc::Receiver<FullEvent>,
     unknown_sites: (mpsc::Sender<(TabId, String)>, mpsc::Receiver<(TabId, String)>),
@@ -107,7 +117,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, store: Store, downloads: PathBuf, open: Vec<String>) -> Self {
+    pub fn new(ctx: &egui::Context, store: Store, downloads: PathBuf, open: Vec<String>) -> std::io::Result<Self> {
         theme::install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -140,6 +150,10 @@ impl App {
             next_id: 0,
             closed: Vec::new(),
             context: WebContext::new(Some(store.dir().join("full"))),
+            addons: Addons::new(ctx, &store.dir().join("addons"), store.settings.block_ads)?,
+            addon_menu: false,
+            addon_path: String::new(),
+            popup_area: None,
             events: Events { sender, ctx: ctx.clone() },
             inbox,
             unknown_sites: mpsc::channel(),
@@ -169,7 +183,7 @@ impl App {
             app.new_tab(false);
         }
         app.pick_colors(ctx);
-        app
+        Ok(app)
     }
 
     fn id(&mut self) -> TabId {
@@ -224,6 +238,9 @@ impl App {
     /// Opens an address given on the command line.
     fn open_text(&mut self, text: &str) {
         let file = std::path::Path::new(text);
+        if is_addon(file) && file.is_file() {
+            return self.addons.offer_file(file);
+        }
         let url = match file.canonicalize() {
             Ok(path) if path.is_file() => Some(format!("file://{}", path.display())),
             _ => resolve(text, self.store.settings.search),
@@ -249,6 +266,8 @@ impl App {
         self.tab_mut().last_used = Instant::now();
         self.sheet = None;
         self.menu = false;
+        self.addon_menu = false;
+        self.addons.close_popup();
         self.address = Address::default();
         self.address.focus = self.tab().url.is_empty();
         self.unsaved = true;
@@ -289,12 +308,14 @@ impl App {
             }
             self.unmatched.retain(|p| *p != page);
         }
+        self.addons.with(|h| h.tab_gone(self.tabs[index].id));
         let tab = &mut self.tabs[index];
         tab.view = View::None;
         tab.leaving = None;
         tab.trail.fresh_view();
         tab.loading = false;
         tab.playing = false;
+        tab.reader = false;
         tab.typed = false;
         tab.picture = None;
         tab.process = None;
@@ -328,7 +349,7 @@ impl App {
     // Navigation
 
     fn wanted_engine(&self, index: usize, url: &str) -> EngineKind {
-        if !self.fast_available() {
+        if !self.fast_available() || self.addons.owner(url).is_some() {
             return EngineKind::Full;
         }
         match &self.tabs[index].only_here {
@@ -344,7 +365,7 @@ impl App {
     }
 
     fn load(&mut self, index: usize, url: &str, engine: EngineKind) {
-        if self.tabs[index].engine != engine {
+        if self.tabs[index].engine != engine || !self.view_fits(index, url) {
             self.sleep(index);
         }
         let tab = &mut self.tabs[index];
@@ -359,7 +380,8 @@ impl App {
         tab.blocked = 0;
         tab.loading = true;
         let id = tab.id;
-        match &tab.view {
+        self.follow_rules(index);
+        match &self.tabs[index].view {
             View::Full { view, .. } => {
                 let _ = view.load_url(url);
             }
@@ -374,6 +396,35 @@ impl App {
             self.check_site(id, url);
         }
         self.unsaved = true;
+    }
+
+    /// Whether the tab's view can show `url`: add-on pages need one of their own, and pages opened
+    /// before an add-on came or went have old scripts.
+    fn view_fits(&self, index: usize, url: &str) -> bool {
+        match &self.tabs[index].view {
+            View::Full { own, scripts_age, .. } => *scripts_age == self.addons.scripts_age && *own == self.addons.owner(url),
+            View::Fast { scripts_age, .. } => *scripts_age == self.addons.scripts_age,
+            View::None => true,
+        }
+    }
+
+    /// Gives a page the blocking rules for its site, if it has older ones or those of another site.
+    fn follow_rules(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
+        let site = site_of(&tab.url).unwrap_or_default();
+        if !tab.is_awake() || tab.rules.as_ref().is_some_and(|(age, s)| *age == self.addons.rules_age && *s == site) {
+            return;
+        }
+        match &tab.view {
+            View::Full { view, .. } => self.addons.block(view, tab.private, &tab.url),
+            View::Fast { page, .. } => {
+                if let Some(fast) = &self.fast {
+                    fast.engine.block(*page, &self.addons.blocked(tab.private, &addons::host_of(&tab.url)));
+                }
+            }
+            View::None => {}
+        }
+        tab.rules = Some((self.addons.rules_age, site));
     }
 
     /// System engines disagree on what to show for a site that doesn't exist, some show nothing,
@@ -416,8 +467,8 @@ impl App {
         }
     }
 
-    fn reload(&mut self) {
-        let tab = self.tab_mut();
+    fn reload(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
         if tab.url.is_empty() {
             return;
         }
@@ -425,8 +476,14 @@ impl App {
             let url = tab.url.clone();
             tab.trail.fresh_view();
             let engine = tab.engine;
-            return self.load(self.current, &url, engine);
+            return self.load(index, &url, engine);
         }
+        let url = tab.url.clone();
+        if !self.view_fits(index, &url) {
+            return self.sleep(index);
+        }
+        self.follow_rules(index);
+        let tab = &mut self.tabs[index];
         tab.typed = false;
         match &tab.view {
             View::Full { view, .. } => {
@@ -534,10 +591,11 @@ impl App {
         if on {
             tab.typed = false;
             tab.playing = false;
+            tab.reader = false;
             return;
         }
         tab.trail.finished();
-        if !tab.private && tab.error.is_none() {
+        if !tab.private && tab.error.is_none() && self.addons.owner(&tab.url).is_none() {
             let (url, title) = (tab.url.clone(), tab.title.clone());
             self.store.visit(&url, &title);
         }
@@ -561,6 +619,11 @@ impl App {
                     let private = self.index(tab).is_some_and(|i| self.tabs[i].private);
                     self.open(&url, private, false);
                 }
+                FullEvent::Reader { tab, on } => match (self.index(tab), on) {
+                    (Some(i), Some(on)) => self.tabs[i].reader = on,
+                    (_, None) => self.say("There is no article on this page"),
+                    _ => {}
+                },
                 FullEvent::Shortcut(action) => self.todo.push(Do::Shortcut(action)),
                 FullEvent::Scrolled { tab, y } => {
                     if let Some(i) = self.index(tab) {
@@ -570,6 +633,8 @@ impl App {
                 FullEvent::Pressed => {
                     self.menu = false;
                     self.address = Address::default();
+                    self.addon_menu = false;
+                    self.addons.close_popup();
                 }
                 FullEvent::Typed { tab } => {
                     if let Some(i) = self.index(tab) {
@@ -606,6 +671,9 @@ impl App {
                     d.received = std::fs::metadata(&d.path).map_or(0, |m| m.len());
                     d.total = d.received;
                     d.state = if ok { DownloadState::Done } else { DownloadState::Failed };
+                    if ok && is_addon(&d.path) {
+                        self.addons.offer_file(&d.path);
+                    }
                     let text = if ok { format!("Downloaded {}", file_name(&d.path)) } else { format!("{} didn't download", file_name(&d.path)) };
                     self.say(text);
                     let kept = self.store.save_downloads();
@@ -706,6 +774,11 @@ impl App {
                         tab.scroll = y;
                     }
                 }
+                Event::Said { page, binding, context, text } => {
+                    if let (Some(id), Some(fast)) = (self.by_page(page).map(|t| t.id), &self.fast) {
+                        self.addons.hear_fast(id, fast.engine.remote(), page, context, &binding, &text);
+                    }
+                }
                 Event::Blocked { page } => {
                     if let Some(tab) = self.by_page(page) {
                         tab.blocked += 1;
@@ -790,13 +863,19 @@ impl App {
                 self.sheet = None;
                 self.address.focus = true;
             }
-            Action::Reload => self.reload(),
+            Action::Reload => self.reload(self.current),
             Action::Back => self.step(-1),
             Action::Forward => self.step(1),
             Action::Find => {
                 if !self.tab().url.is_empty() && self.sheet.is_none() {
                     let find = &mut self.tab_mut().find;
                     (find.open, find.focus) = (true, true);
+                }
+            }
+            Action::Reader => {
+                let tab = self.tab();
+                if let Some(view) = tab.full().filter(|_| tab.url.starts_with("http")) {
+                    full::reader(view, tab.id, &self.events, &self.colors);
                 }
             }
             Action::Bookmark => {
@@ -813,6 +892,7 @@ impl App {
             Action::History => self.show(Sheet::History),
             Action::Downloads => self.show(Sheet::Downloads),
             Action::Settings => self.show(Sheet::Settings),
+            Action::Addons => self.show(Sheet::Addons),
             Action::ZoomIn => self.zoom(1.1),
             Action::ZoomOut => self.zoom(1.0 / 1.1),
             Action::ZoomReset => self.zoom(0.0),
@@ -931,7 +1011,7 @@ impl App {
                 self.tab_mut().only_here = Some((site, EngineKind::Fast));
                 self.use_mode(self.current, EngineKind::Fast, None);
             }
-            Do::Retry => self.reload(),
+            Do::Retry => self.reload(self.current),
             Do::StopLoading => {
                 let tab = self.tab_mut();
                 tab.loading = false;
@@ -948,15 +1028,6 @@ impl App {
                     View::None => {}
                 }
             }
-            Do::RestartFast => {
-                for i in 0..self.tabs.len() {
-                    if self.tabs[i].page().is_some() {
-                        self.sleep(i);
-                    }
-                }
-                let kept = self.store.save_settings();
-                self.keep(kept);
-            }
             Do::ClearHistory => {
                 self.store.clear_history();
                 let kept = self.store.flush();
@@ -972,11 +1043,150 @@ impl App {
                 self.clear_data = true;
                 self.say("Cookies and site data cleared");
             }
+            Do::PressAddon(uuid) => {
+                let open = self.addons.popup.as_ref().is_some_and(|p| p.addon == uuid);
+                self.addons.close_popup();
+                self.addon_menu = false;
+                self.menu = false;
+                if !open {
+                    self.addons.with(|h| h.press(&uuid));
+                }
+            }
+            Do::PressAddonMenu(uuid, item) => {
+                self.addon_menu = false;
+                self.addons.with(|h| h.press_menu(&uuid, &item));
+            }
+            Do::AnswerAddon(yes) => self.addons.answer(yes),
             Do::SaveSettings => {
                 let kept = self.store.save_settings();
                 self.keep(kept);
             }
         }
+    }
+
+    // Add-ons
+
+    fn run_addon(&mut self, action: extensions::Action, frame: &eframe::Frame) {
+        use extensions::Action as Act;
+        match action {
+            Act::Reply { .. } => {}
+            Act::StartBackground { addon, url } => self.addons.start_background(frame, &mut self.context, addon, &url),
+            Act::StopBackground { addon } => self.addons.stop_background(&addon),
+            Act::ScriptsChanged => {
+                self.addons.scripts_age += 1;
+                // Those out of sight can start anew without anyone noticing.
+                for i in 0..self.tabs.len() {
+                    let t = &self.tabs[i];
+                    if i != self.current && t.is_awake() && !t.private && !t.typed && !t.playing {
+                        self.sleep(i);
+                    }
+                }
+            }
+            Act::RulesChanged => self.addons.take_rules(),
+            Act::OpenPopup { addon, url } => {
+                self.sheet = None;
+                self.menu = false;
+                self.addon_menu = false;
+                self.addons.open_popup(addon, url);
+            }
+            Act::ClosePopup { addon } => {
+                if self.addons.popup.as_ref().is_some_and(|p| p.addon == addon) {
+                    self.addons.close_popup();
+                }
+            }
+            Act::PopupSize { addon, width, height } => {
+                if let Some(p) = self.addons.popup.as_mut().filter(|p| p.addon == addon) {
+                    let asked = egui::vec2(width as f32, height as f32).clamp(egui::vec2(200.0, 60.0), egui::vec2(800.0, 600.0));
+                    // From then on it only grows, since a page can follow its window and shrink with it.
+                    p.size = if p.sized { p.size.max(asked) } else { asked };
+                    p.sized = true;
+                }
+            }
+            Act::OpenTab { url, active, reply } => {
+                let private = self.tab().private && self.addons.owner(&url).is_none();
+                if url.is_empty() {
+                    self.new_tab(private);
+                } else {
+                    self.open(&url, private, !active);
+                }
+                if let Some(reply) = reply {
+                    let tab = self.addon_tabs().pop().expect("just opened");
+                    self.addons.with(|h| h.opened(reply, tab));
+                }
+            }
+            Act::LoadTab { tab, url } => {
+                if let Some(i) = self.index(tab) {
+                    self.go(i, &url);
+                }
+            }
+            Act::SelectTab { tab } => self.todo.push(Do::Select(tab)),
+            Act::CloseTab { tab } => self.todo.push(Do::Close(tab)),
+            Act::SleepTab { tab } => self.todo.push(Do::Sleep(tab)),
+            Act::ReloadTab { tab } => {
+                if let Some(i) = self.index(tab) {
+                    self.reload(i);
+                }
+            }
+            Act::StepTab { tab, by } => {
+                if self.tab().id == tab {
+                    self.step(by);
+                }
+            }
+            Act::ZoomTab { tab, zoom } => {
+                if let Some(i) = self.index(tab) {
+                    self.tabs[i].zoom = if zoom == 0.0 { 1.0 } else { zoom.clamp(0.3, 4.0) };
+                    if let Some(view) = self.tabs[i].full() {
+                        let _ = view.zoom(self.tabs[i].zoom);
+                    }
+                }
+            }
+            Act::Run { tab, world, script, .. } => {
+                match (self.index(tab).map(|i| &self.tabs[i].view), &self.fast) {
+                    (Some(View::Full { view, .. }), _) => crate::bridge::run(view, world.as_deref(), &script),
+                    (Some(View::Fast { page, .. }), Some(fast)) => fast.engine.run(*page, world.as_deref(), &script),
+                    _ => {}
+                }
+            }
+            Act::Fetch { reply, addon, url, method, headers, body } => {
+                use base64::prelude::*;
+                let body = body.and_then(|b| BASE64_STANDARD.decode(b).ok());
+                self.addons.fetch(addon, reply, crate::http::Ask { url, method, headers, body, ..Default::default() });
+            }
+            Act::Ask { reply, method, args } => {
+                let result = if method == "downloads.download" {
+                    // The page's engine downloads what it can't show.
+                    let url = args.first().and_then(|a| a["url"].as_str()).unwrap_or("").to_string();
+                    if url.starts_with("http") {
+                        self.open(&url, false, true);
+                        Ok(1.into())
+                    } else {
+                        Err("Only web addresses can be downloaded".into())
+                    }
+                } else {
+                    addons::ask(&mut self.store, &method, &args)
+                };
+                self.addons.with(|h| h.answer(reply, result));
+            }
+            Act::AskPermission { reply, addon, name, lines, permissions } => {
+                self.addons.questions.push(addons::Question::Permission { addon, name, reply, lines, permissions });
+            }
+            Act::Notify { title, message } => self.say(if message.is_empty() { title } else { format!("{title}: {message}") }),
+        }
+    }
+
+    fn addon_tabs(&self) -> Vec<extensions::Tab> {
+        let one = |(i, t): (usize, &Tab)| extensions::Tab {
+            id: t.id,
+            url: t.url.clone(),
+            title: t.title.clone(),
+            active: i == self.current,
+            private: t.private,
+            loading: t.loading,
+            asleep: t.is_asleep(),
+            playing: t.playing,
+            zoom: t.zoom,
+        };
+        self.tabs.iter().enumerate().map(one).collect()
     }
 
     fn fast_profile(&self) -> PathBuf {
@@ -1007,6 +1217,8 @@ impl App {
     pub fn logic(&mut self, ctx: &egui::Context) {
         self.take_full_events();
         self.take_fast_events(ctx);
+        let tabs = self.addon_tabs();
+        self.addons.with(|h| h.set_tabs(tabs));
         self.sample = self.meter.get();
         self.match_processes();
         self.sleep_idle(ctx);
@@ -1130,6 +1342,11 @@ impl App {
         if self.area.width() < 1.0 {
             return;
         }
+        for action in self.addons.take_actions() {
+            self.run_addon(action, frame);
+            ctx.request_repaint();
+        }
+        self.addons.place(frame, &mut self.context, self.popup_area.take(), ctx.pixels_per_point());
         if std::mem::take(&mut self.take_keyboard) {
             if let Some(view) = self.tab().full() {
                 full::focus_window(frame, view);
@@ -1142,10 +1359,11 @@ impl App {
             if front && !self.tabs[i].is_awake() && !self.tabs[i].url.is_empty() {
                 self.wake(i, scale, ctx, frame);
             }
+            self.follow_rules(i);
             let area = self.area;
             let tab = &mut self.tabs[i];
             match &mut tab.view {
-                View::Full { view, shown, bounds } => {
+                View::Full { view, shown, bounds, .. } => {
                     let place = full::rect(area.translate(egui::vec2(0.0, self.push)), scale);
                     if front && place != *bounds {
                         let _ = view.set_bounds(place);
@@ -1161,7 +1379,7 @@ impl App {
                         }
                     }
                 }
-                View::Fast { page, visible, size } => {
+                View::Fast { page, visible, size, .. } => {
                     let Some(fast) = &self.fast else { continue };
                     let wanted = fast_size(area, scale, tab.zoom);
                     if front && *size != wanted {
@@ -1180,7 +1398,7 @@ impl App {
             }
         }
         let count = self.tabs.iter().filter(|t| t.full().is_some()).count();
-        full::OPEN_VIEWS.store(count, Ordering::Relaxed);
+        full::OPEN_VIEWS.store(count + self.addons.views(), Ordering::Relaxed);
     }
 
     fn wake(&mut self, index: usize, scale: f32, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -1198,11 +1416,13 @@ impl App {
         if tab.engine == EngineKind::Fast {
             let fast = self.fast.as_ref().expect("started");
             let size = fast_size(self.area, scale, tab.zoom);
-            let page = fast.engine.open(&tab.url, tab.private, size.0, size.1, size.2);
-            tab.view = View::Fast { page, visible: true, size };
+            let page = fast.engine.open(self.addons.setup(&tab.url, tab.private, size));
+            tab.view = View::Fast { page, visible: true, size, scripts_age: self.addons.scripts_age };
+            tab.rules = Some((self.addons.rules_age, site_of(&tab.url).unwrap_or_default()));
             return;
         }
         let bounds = full::rect(self.area, scale);
+        let own = self.addons.owner(&tab.url);
         let setup = full::Setup {
             tab: tab.id,
             url: &tab.url,
@@ -1210,6 +1430,8 @@ impl App {
             bounds,
             scroll: tab.scroll,
             downloads: &self.downloads,
+            addons: &self.addons,
+            own: own.clone(),
         };
         match full::open(frame, &mut self.context, &self.events, setup) {
             Ok(view) => {
@@ -1217,7 +1439,8 @@ impl App {
                     let _ = view.zoom(tab.zoom);
                 }
                 let _ = view.focus();
-                tab.view = View::Full { view, shown: true, bounds };
+                tab.view = View::Full { view, shown: true, bounds, own, scripts_age: self.addons.scripts_age };
+                tab.rules = Some((self.addons.rules_age, site_of(&tab.url).unwrap_or_default()));
             }
             Err(e) => {
                 tab.loading = false;
@@ -1231,8 +1454,7 @@ impl App {
             return true;
         }
         let Some(program) = &self.program else { return false };
-        let block = self.store.settings.block_ads;
-        match Fast::start(program, self.fast_profile(), self.downloads.clone(), block, &self.meter, ctx) {
+        match Fast::start(program, self.fast_profile(), self.downloads.clone(), &self.meter, ctx) {
             Ok(fast) => self.fast = Some(fast),
             Err(e) => {
                 self.program = None;
@@ -1248,7 +1470,7 @@ impl App {
             return;
         }
         let bounds = full::rect(Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0)), 1.0);
-        let setup = full::Setup { tab: 0, url: "about:blank", private: false, bounds, scroll: 0.0, downloads: &self.downloads };
+        let setup = full::Setup { tab: 0, url: "about:blank", private: false, bounds, scroll: 0.0, downloads: &self.downloads, addons: &self.addons, own: None };
         if let Ok(view) = full::open(frame, &mut self.context, &self.events, setup) {
             let _ = view.set_visible(false);
             let _ = view.clear_all_browsing_data();
@@ -1261,6 +1483,7 @@ impl App {
         for tab in &mut self.tabs {
             tab.view = View::None;
         }
+        self.addons.quit();
         self.stop_fast();
     }
 }
@@ -1269,6 +1492,10 @@ impl App {
 fn fast_size(area: Rect, scale: f32, zoom: f64) -> (u32, u32, f64) {
     let css = |v: f32| ((v as f64 / zoom).round() as u32).max(1);
     (css(area.width()), css(area.height()), scale as f64 * zoom)
+}
+
+fn is_addon(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xpi") || e.eq_ignore_ascii_case("crx"))
 }
 
 pub fn file_name(path: &std::path::Path) -> String {

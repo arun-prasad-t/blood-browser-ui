@@ -1,5 +1,6 @@
 //! Draws the window: the rail with the tabs, the toolbar, and the page area.
 
+mod addons;
 mod bars;
 mod page;
 mod sheets;

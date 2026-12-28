@@ -42,6 +42,15 @@ interface Page {
     fun save(): Bundle?
     fun restore(state: Bundle): Boolean
 
+    /** Runs a script of an extension in the page itself. [world] is null for the page's own scripts. */
+    fun runAddon(addon: String, world: String?, script: String)
+
+    /** The scripts of extensions changed. The next page gets the new ones. */
+    fun renewAddons()
+
+    /** Extensions block other things than before. */
+    fun rulesChanged()
+
     fun shown()
     fun hidden()
     fun applySettings()

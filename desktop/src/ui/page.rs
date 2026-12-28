@@ -23,6 +23,8 @@ impl App {
             let frame = Frame::new().fill(c.frame).inner_margin(Margin { left: 8, right: 0, top: 0, bottom: 0 });
             Panel::right("menu").exact_size(290.0).resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| self.draw_menu(ui));
         }
+        self.draw_addon_side(ui);
+        self.draw_addon_question(ui);
         let whole = ui.available_rect_before_wrap();
         ui.painter().rect_filled(whole, RADIUS, c.surface);
         if self.sheet.is_none() {

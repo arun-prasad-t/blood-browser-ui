@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts Android in a container on a 64-bit Arm machine and waits until it can be used:
-#   ANDROID_SERIAL=localhost:5555 start-android.sh VERSION
+#   ANDROID_SERIAL=localhost:5555 start-android.sh VERSION [WEBVIEW_APK]
+# The ones in the images are years old. A phone gets new ones from the Play Store.
 # Now and then it stops or hangs while it boots, so it gets three tries.
 set -uo pipefail
 sudo modprobe binder_linux
@@ -11,10 +12,19 @@ if [ "$1" -lt 12 ]; then
     image=$1.0.0-latest
     lscpu | grep -q 32-bit || docker run --rm --privileged tonistiigi/binfmt --install arm
 fi
+webview=()
+if [ -n "${2:-}" ]; then
+    place=$(docker export "$(docker create "redroid/redroid:$image")" | tar t | grep '/webview\.apk$' | head -1)
+    folder=$(mktemp -d)
+    cp "$2" "$folder/webview.apk"
+    chmod -R a+rX "$folder"
+    echo "The new WebView goes to /$(dirname "$place")"
+    webview=(-v "$folder:/$(dirname "$place")")
+fi
 for try in 1 2 3; do
     docker rm -f android >/dev/null 2>&1
     adb disconnect >/dev/null 2>&1
-    docker run -itd --privileged --name android -p 5555:5555 "redroid/redroid:$image" \
+    docker run -itd --privileged --name android -p 5555:5555 "${webview[@]}" "redroid/redroid:$image" \
         androidboot.redroid_gpu_mode=guest androidboot.redroid_width=1080 androidboot.redroid_height=2400 androidboot.redroid_dpi=420 || exit 1
     for _ in $(seq 45); do
         adb connect "$ANDROID_SERIAL" >/dev/null
