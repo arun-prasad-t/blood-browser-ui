@@ -13,8 +13,15 @@ import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
@@ -23,6 +30,8 @@ import android.os.Debug
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.print.PrintManager
 import android.provider.Settings as PhoneSettings
 import android.text.InputType
 import android.view.Gravity
@@ -33,6 +42,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -52,19 +62,24 @@ import com.bloodkite.browser.Tab.Notice
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Download
 import com.bloodkite.browser.core.Engine
+import com.bloodkite.browser.core.Https
 import com.bloodkite.browser.core.Theme
 import com.bloodkite.browser.page.Failure
 import com.bloodkite.browser.page.FastPage
 import com.bloodkite.browser.page.FullPage
 import com.bloodkite.browser.page.FullPageActivity
 import com.bloodkite.browser.page.Held
+import com.bloodkite.browser.page.Media
 import com.bloodkite.browser.page.Page
 import com.bloodkite.browser.page.PageHost
 import com.bloodkite.browser.page.SwitchReason
+import com.bloodkite.browser.reader.Article
+import com.bloodkite.browser.reader.Reader
 import com.bloodkite.browser.ui.Kit
 import com.bloodkite.browser.ui.OnText
 import com.bloodkite.browser.ui.Palette
 import com.bloodkite.browser.ui.Screens
+import com.bloodkite.browser.ui.SwipeRow
 import com.bloodkite.browser.ui.margins
 import com.bloodkite.browser.ui.weight
 import org.json.JSONArray
@@ -74,7 +89,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /** The browser's one window: a page, the address bar below it, and whatever screen is open on top. */
-class MainActivity : Activity(), FullPageActivity {
+class MainActivity : Activity(), FullPageActivity, Reader.Host {
     private val app get() = application as App
     val store get() = app.store
     val blood get() = app.blood
@@ -98,6 +113,13 @@ class MainActivity : Activity(), FullPageActivity {
     private var fullScreen: View? = null
     private var hideFullScreen: () -> Unit = {}
 
+    /** Whether the video there is wide, as soon as the page says so. */
+    private var fullScreenWide: Boolean? = null
+    private var rebuildLater = false
+
+    /** The page that the media notification belongs to. */
+    private var player: FullPage? = null
+
     /** Screens open on top, oldest first. Kept as recipes, so going back shows them up to date. */
     private val overlays = ArrayList<() -> View>()
     private var sheet = false
@@ -116,6 +138,15 @@ class MainActivity : Activity(), FullPageActivity {
     /** Cookies of private tabs, one set for each engine, gone when the last private tab closes. */
     private var privateProfile: String? = null
     private var privateContext: String? = null
+
+    /** The article on the screen, if there is one. */
+    private var reader: Reader? = null
+
+    /** Offers to bring a closed tab back, for a few seconds. */
+    private var undo: View? = null
+
+    /** Sites someone chose to open without https although HTTPS-only mode is on. Asked again after a restart. */
+    private val httpAllowed = HashSet<String>()
 
     override val activity: Activity get() = this
 
@@ -143,6 +174,11 @@ class MainActivity : Activity(), FullPageActivity {
     }
 
     private fun handle(intent: Intent) {
+        if (intent.action == SHOW_PLAYING) {
+            val tab = tabs.all.find { it.page != null && it.page === player } ?: return
+            if (tab !== tabs.selected) open(tab)
+            return
+        }
         val text = when (intent.action) {
             Intent.ACTION_VIEW -> intent.dataString?.takeIf(Address::isWeb)
             Intent.ACTION_WEB_SEARCH -> intent.getStringExtra("query")
@@ -151,6 +187,7 @@ class MainActivity : Activity(), FullPageActivity {
         } ?: return
         closeAll()
         val url = Address.resolve(text, store.settings.search) ?: return
+        if (intent.getBooleanExtra(FROM_HOME, false)) tabs.all.find { !it.private && it.url == url }?.let { return open(it) }
         if (!tabs.selected.isStart || tabs.selected.private) select(Tab(false).also(tabs::add))
         go(url)
     }
@@ -212,7 +249,10 @@ class MainActivity : Activity(), FullPageActivity {
             }
             addTextChangedListener(OnText { if (typing) suggest(it) })
         }
-        bar = kit.row()
+        bar = SwipeRow(this) { next -> tabs.beside(next)?.let(::select) }.apply {
+            gravity = Gravity.CENTER_VERTICAL
+            enabled = { !typing }
+        }
         barShows = null
         fillBar()
 
@@ -267,8 +307,13 @@ class MainActivity : Activity(), FullPageActivity {
     }
 
     private fun rebuild() {
+        // New views would push a video off the whole screen, and turning the phone for one is when this is called.
+        if (fullScreen != null) {
+            rebuildLater = true
+            return
+        }
         typing = false
-        (tabs.selected.page?.view?.parent as? ViewGroup)?.removeAllViews()
+        content.removeAllViews()
         cover.removeAllViews()
         build()
         show()
@@ -295,7 +340,8 @@ class MainActivity : Activity(), FullPageActivity {
             else -> R.drawable.ic_triangle_alert
         }
         // A page that loads reports often. New buttons each time would lose the touch of someone pressing one.
-        val shows = listOf(typing, fast, icon, tabs.shown.size)
+        val readable = !typing && !tab.isStart && tab.readable && tab.failure == null
+        val shows = listOf(typing, fast, icon, tabs.shown.size, readable)
         if (shows == barShows) return
         barShows = shows
         filling = true
@@ -311,8 +357,9 @@ class MainActivity : Activity(), FullPageActivity {
         }
         val field = kit.row(lead, address.weight(1f, MATCH_PARENT),
             if (fast) kit.icon(R.drawable.ic_gauge, 16, colors.accent).apply { contentDescription = "Fast mode" } else null,
+            if (readable) kit.iconButton(R.drawable.ic_book_open, "Reader view", 18) { openReader() } else null,
             if (typing) kit.iconButton(R.drawable.ic_x, "Clear", 18) { address.setText("") } else null).apply {
-            setPadding(kit.dp(14), 0, if (typing) 0 else kit.dp(14), 0)
+            setPadding(kit.dp(14), 0, if (typing || readable) 0 else kit.dp(14), 0)
             background = kit.shape(colors.surface, 14, if (typing) colors.accent else 0, 2)
             setOnClickListener { address.requestFocus() }
         }
@@ -332,7 +379,7 @@ class MainActivity : Activity(), FullPageActivity {
                 }, FrameLayout.LayoutParams(WRAP_CONTENT, kit.dp(24), Gravity.CENTER))
                 setOnClickListener { openScreen { tabs() } }
             })
-            bar.addView(kit.iconButton(R.drawable.ic_ellipsis_vertical, "Menu") { openSheet { screens.menu(tabs.selected) } })
+            bar.addView(kit.iconButton(R.drawable.ic_ellipsis_vertical, "Menu") { openSheet { menu(tabs.selected) } })
         }
         bar.setPadding(kit.dp(12), kit.dp(5), kit.dp(6), kit.dp(8))
         filling = false
@@ -398,7 +445,7 @@ class MainActivity : Activity(), FullPageActivity {
                     }
                 }
             }
-        }, SUGGEST, android.os.SystemClock.uptimeMillis() + 180)
+        }, SUGGEST, SystemClock.uptimeMillis() + 180)
     }
 
     // What the middle of the screen shows
@@ -423,10 +470,17 @@ class MainActivity : Activity(), FullPageActivity {
             failure != null -> screens.failed(tab, failure)
             else -> tab.page?.view ?: return
         }
-        if (view.parent === content && content.childCount == 1) return
-        content.removeAllViews()
-        (view.parent as? ViewGroup)?.removeView(view)
-        content.addView(view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // A page that is taken off the screen stops its video. One that plays is moved out of view instead.
+        val playing = player?.takeIf { it.playing && it.view !== view }?.view
+        val wanted = listOfNotNull(playing, view)
+        playing?.translationX = AWAY
+        view.translationX = 0f
+        if (List(content.childCount, content::getChildAt) == wanted) return
+        for (i in content.childCount - 1 downTo 0) if (content.getChildAt(i) !== playing) content.removeViewAt(i)
+        for (v in wanted) if (v.parent !== content) {
+            (v.parent as? ViewGroup)?.removeView(v)
+            content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
     }
 
     private fun showNotice() {
@@ -477,9 +531,9 @@ class MainActivity : Activity(), FullPageActivity {
         refreshOverlay()
     }
 
-    private fun openSheet(build: () -> View) {
+    fun openSheet(build: Screens.() -> View) {
         overlays.clear()
-        overlays += build
+        overlays += { screens.build() }
         sheet = true
         refreshOverlay()
     }
@@ -525,6 +579,7 @@ class MainActivity : Activity(), FullPageActivity {
     }
 
     private fun closeAll() {
+        reader = null
         overlays.clear()
         sheet = false
         cover.removeAllViews()
@@ -615,6 +670,7 @@ class MainActivity : Activity(), FullPageActivity {
     private fun select(tab: Tab) {
         val old = tabs.selected
         if (old !== tab) {
+            showFullScreen(null) {}
             old.page?.hidden()
             if (old.isStart && old in tabs.all && old.private == tab.private) tabs.all.remove(old)
         }
@@ -650,7 +706,7 @@ class MainActivity : Activity(), FullPageActivity {
 
     fun closeTab(tab: Tab, fromList: Boolean) {
         val wasSelected = tab === tabs.selected
-        val next = tabs.remove(tab)
+        val next = tabs.close(tab)
         tab.page?.destroy()
         tab.page = null
         if (tab.private && tabs.all.none { it.private }) endPrivate()
@@ -658,7 +714,58 @@ class MainActivity : Activity(), FullPageActivity {
             tabs.save()
             showAddress()
         }
-        if (fromList) refreshOverlay()
+        if (fromList) {
+            refreshOverlay()
+            if (tabs.closed.firstOrNull()?.first === tab) offerUndo(tab)
+        }
+    }
+
+    private fun offerUndo(tab: Tab) {
+        hideUndo()
+        val colors = kit.colors
+        val made = kit.row(kit.text("Closed ${tab.title.ifEmpty { Address.display(tab.url) }}", 15f, colors.surface, lines = 1).weight(1f),
+            kit.text("Undo", 15f, colors.surface, 700).apply {
+                gravity = Gravity.CENTER
+                minWidth = kit.dp(64)
+                minHeight = kit.dp(48)
+                background = kit.press(null, 10)
+                accessibilityDelegate = Kit.asButton
+                setOnClickListener {
+                    hideUndo()
+                    tabs.reopen(tab)
+                    showAddress()
+                    if (overlays.isNotEmpty()) refreshOverlay()
+                }
+            }).apply {
+            setPadding(kit.dp(16), 0, kit.dp(4), 0)
+            background = kit.shape(colors.text, 12)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        undo = made
+        // Above the bar at the bottom of the list of tabs, and above the address bar.
+        root.addView(made, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
+            setMargins(kit.dp(12), 0, kit.dp(12), root.getChildAt(0).paddingBottom + kit.dp(76))
+        })
+        main.postAtTime(::hideUndo, UNDO, SystemClock.uptimeMillis() + 6000)
+    }
+
+    private fun hideUndo() {
+        main.removeCallbacksAndMessages(UNDO)
+        undo?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        undo = null
+    }
+
+    /** Opens a tab from the list of those closed lately. */
+    fun reopen(tab: Tab) {
+        hideUndo()
+        tabs.reopen(tab)
+        open(tab)
+    }
+
+    fun forgetClosed() {
+        hideUndo()
+        tabs.forgetClosed()
+        refreshOverlay()
     }
 
     fun showOtherKind() {
@@ -710,11 +817,51 @@ class MainActivity : Activity(), FullPageActivity {
     fun go(url: String) {
         if (typing) endTyping()
         closeAll()
+        tabs.selected.upgrade = null
         load(tabs.selected, url)
         show()
     }
 
+    /**
+     * In HTTPS-only mode, opens the https address instead of [url] and returns true. A site that then leads back to
+     * http has no https to offer, so the person is asked.
+     */
+    private fun secured(tab: Tab, url: String): Boolean {
+        if (!store.settings.httpsOnly || Address.site(url) in httpAllowed) return false
+        val secure = Https.upgrade(url) ?: return false
+        val last = tab.upgrade
+        if (last?.to == secure && SystemClock.elapsedRealtime() - last.at < 30_000) {
+            tab.page?.stop()
+            noHttps(tab, url)
+        } else {
+            val now = Tab.Upgrade(url, secure)
+            tab.upgrade = now
+            load(tab, secure)
+            // Some servers leave a secure connection hanging, and the engine would wait half a minute or more.
+            main.postDelayed({
+                if (tab.upgrade === now && !now.answered && tab.failure == null && tab.url == secure && isOnline()) {
+                    tab.page?.stop()
+                    noHttps(tab, url)
+                }
+            }, 10_000)
+        }
+        return true
+    }
+
+    private fun noHttps(tab: Tab, url: String) {
+        tab.url = url
+        tab.progress = 100
+        tab.failure = Tab.Failed(url, Failure.NoHttps, "")
+        if (tab === tabs.selected) show()
+    }
+
+    fun openWithoutHttps(url: String) {
+        Address.site(url)?.let(httpAllowed::add)
+        go(url)
+    }
+
     private fun load(tab: Tab, url: String) {
+        if (secured(tab, url)) return
         if (Address.site(url) != Address.site(tab.url)) tab.engine = null
         tab.failure = null
         tab.notice = null
@@ -744,6 +891,7 @@ class MainActivity : Activity(), FullPageActivity {
 
     fun reload() {
         val tab = tabs.selected
+        tab.upgrade = null
         if (tab.failure != null || tab.page == null) load(tab, tab.failure?.url ?: tab.url) else tab.page?.reload()
     }
 
@@ -809,6 +957,7 @@ class MainActivity : Activity(), FullPageActivity {
     override fun onRendererGone() {
         // Called while a view is still on the stack, so the views are destroyed a moment later.
         main.post {
+            showFullScreen(null) {}
             tabs.all.filter { it.page?.engine == Engine.Full }.forEach(tabs::sleep)
             if (tabs.selected.asleep) wake(tabs.selected)
             show()
@@ -820,7 +969,10 @@ class MainActivity : Activity(), FullPageActivity {
 
         override fun onAddress(url: String) {
             if (url == "about:blank" && tab.url.isNotEmpty()) return
+            // Addresses that didn't pass through takesOver: sent forms, and everything in fast mode.
+            if (secured(tab, url)) return
             val moved = url != tab.url
+            if (moved) tab.readable = false
             if (moved && Address.site(url) != Address.site(tab.url)) {
                 tab.engine = null
                 tab.notice = null
@@ -852,14 +1004,34 @@ class MainActivity : Activity(), FullPageActivity {
 
         override fun onProgress(percent: Int) {
             tab.progress = percent
+            if (percent == 100) checkReadable()
             if (!current) return
             progress.progress = percent
             progress.visibility = if (percent < 100) View.VISIBLE else View.INVISIBLE
         }
 
-        override fun onNavigationChanged() = Unit
+        override fun onNavigationChanged() {
+            tab.upgrade?.let { if (it.to == tab.url) it.answered = true }
+            checkReadable()
+        }
+
+        /** Asks a moment later, since many pages write their text only when they have loaded. */
+        private fun checkReadable() {
+            main.removeCallbacks(check)
+            main.postDelayed(check, 700)
+        }
+
+        private val check = Runnable {
+            val url = tab.url
+            tab.page?.ask(Article.LOOKS_READABLE) { answer ->
+                if (tab.url != url || tab.readable == (answer == "yes")) return@ask
+                tab.readable = answer == "yes"
+                if (current) showAddress()
+            }
+        }
 
         override fun onFailure(url: String, failure: Failure, detail: String) {
+            tab.upgrade?.let { if (it.to == url && isOnline() && (failure == Failure.Insecure || failure == Failure.Other)) return noHttps(tab, it.from) }
             tab.url = url
             tab.failure = Tab.Failed(url, failure, detail)
             if (current) show()
@@ -916,6 +1088,10 @@ class MainActivity : Activity(), FullPageActivity {
 
         override fun takesOver(url: String, byGesture: Boolean): Boolean {
             if (Address.isWeb(url)) {
+                if (store.settings.httpsOnly && Https.upgrade(url) != null && Address.site(url) !in httpAllowed) {
+                    main.post { if (tab in tabs.all) secured(tab, url) }
+                    return true
+                }
                 val toFast = blood.supported && tab.engine == null && store.siteChoice(url) == Engine.Fast && tab.page?.engine == Engine.Full
                 if (toFast) main.post { load(tab, url) }
                 return toFast
@@ -990,6 +1166,68 @@ class MainActivity : Activity(), FullPageActivity {
         tab.page?.setDesktop(tab.desktop)
     }
 
+    // Reader
+
+    fun openReader() {
+        val tab = tabs.selected
+        val url = tab.url
+        tab.page?.ask(Reader.script(this)) { found ->
+            if (tab !== tabs.selected || tab.url != url) return@ask
+            val article = Article.parse(found) ?: return@ask toast("There’s no article on this page.")
+            val made = Reader(this, article, store, app.blocklist, if (tab.private) privateProfile() else null, this)
+            closeAll()
+            reader = made
+            openScreen { made.view(kit) }
+        }
+    }
+
+    override fun closeReader() = closeOverlay()
+
+    override fun openFromReader(url: String) = go(url)
+
+    // Other things to do with a page
+
+    val canPin get() = getSystemService(ShortcutManager::class.java).isRequestPinShortcutSupported
+
+    fun addToHome() {
+        val tab = tabs.selected
+        val site = Address.display(tab.url)
+        val open = Intent(Intent.ACTION_VIEW, Uri.parse(tab.url), this, MainActivity::class.java).putExtra(FROM_HOME, true)
+        val shortcut = ShortcutInfo.Builder(this, tab.url).setShortLabel(tab.title.ifEmpty { site })
+            .setIcon(Icon.createWithAdaptiveBitmap(homeIcon(site, (tab.page as? FullPage)?.view?.favicon))).setIntent(open).build()
+        if (!getSystemService(ShortcutManager::class.java).requestPinShortcut(shortcut, null)) toast("Your home screen doesn’t take shortcuts.")
+    }
+
+    /** The site's own icon if it is big enough to look sharp, else its first letter. The phone cuts the edge into its own shape. */
+    private fun homeIcon(site: String, own: Bitmap?): Bitmap {
+        val size = kit.dp(108)
+        val made = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(made)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val middle = size / 2f
+        if (own != null && own.width >= 48) {
+            canvas.drawColor(android.graphics.Color.WHITE)
+            val half = kit.dp(24).toFloat()
+            canvas.drawBitmap(own, null, android.graphics.RectF(middle - half, middle - half, middle + half, middle + half), paint)
+        } else {
+            canvas.drawColor(Palette.Light.accent)
+            paint.color = Palette.Light.onAccent
+            paint.typeface = Kit.font(this, 700)
+            paint.textSize = kit.dp(40).toFloat()
+            paint.textAlign = Paint.Align.CENTER
+            canvas.drawText(site.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "•", middle, middle - (paint.ascent() + paint.descent()) / 2, paint)
+        }
+        return made
+    }
+
+    /** Android's own print screen, which can also save a PDF. */
+    fun print() {
+        val tab = tabs.selected
+        val page = tab.page as? FullPage ?: return
+        val name = tab.title.ifEmpty { Address.display(tab.url) }
+        getSystemService(PrintManager::class.java).print(name, page.view.createPrintDocumentAdapter(name), null)
+    }
+
     fun startFind() {
         findBar.visibility = View.VISIBLE
         findText.setText("")
@@ -1040,17 +1278,40 @@ class MainActivity : Activity(), FullPageActivity {
         val chosen = booleanArrayOf(true, false, true)
         AlertDialog.Builder(this).setTitle("Clear browsing data").setMultiChoiceItems(names, chosen) { _, i, yes -> chosen[i] = yes }
             .setPositiveButton("Clear") { _, _ ->
-                if (chosen[0]) store.clearHistory()
-                if (chosen[1]) {
-                    CookieManager.getInstance().removeAllCookies(null)
-                    WebStorage.getInstance().deleteAllData()
-                }
-                if (chosen[2]) WebView(this).apply { clearCache(true); destroy() }
-                // The engine keeps its cookies and files in memory. They go with it.
-                if (chosen[1] || chosen[2]) blood.stop()
+                clear(chosen[0], chosen[1], chosen[2])
                 toast("Cleared")
                 refreshOverlay()
             }.setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    /** [done] comes when the cookies are gone too, which takes a moment. */
+    private fun clear(history: Boolean, cookies: Boolean, files: Boolean, done: () -> Unit = {}) {
+        if (history) {
+            store.clearHistory()
+            tabs.forgetClosed()
+        }
+        if (files) WebView(this).apply { clearCache(true); destroy() }
+        // The engine keeps its cookies and files in memory. They go with it.
+        if (cookies || files) blood.stop()
+        if (cookies) {
+            WebStorage.getInstance().deleteAllData()
+            CookieManager.getInstance().removeAllCookies { done() }
+        } else done()
+    }
+
+    /** Closes every tab, forgets what was browsed, and leaves. */
+    fun quit() {
+        closeAll()
+        hideUndo()
+        tabs.all.forEach {
+            it.page?.destroy()
+            it.page = null
+        }
+        if (tabs.all.any { it.private }) endPrivate()
+        privateDownloads.clear()
+        tabs.clear()
+        show()
+        clear(history = true, cookies = true, files = true) { finishAndRemoveTask() }
     }
 
     // Downloads
@@ -1182,18 +1443,77 @@ class MainActivity : Activity(), FullPageActivity {
     }
 
     override fun showFullScreen(view: View?, onHide: () -> Unit) {
-        fullScreen?.let {
-            root.removeView(it)
-            hideFullScreen()
-        }
+        val old = fullScreen
+        if (old == null && view == null) return
+        val hideOld = hideFullScreen
+        // Before the page hears of it, because it answers by asking for the same again.
         fullScreen = view
         hideFullScreen = onHide
-        if (view != null) root.addView(view.apply { setBackgroundColor(android.graphics.Color.BLACK) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        if (Build.VERSION.SDK_INT >= 30) window.insetsController?.apply {
-            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (view != null) hide(WindowInsets.Type.systemBars()) else show(WindowInsets.Type.systemBars())
+        if (old != null) {
+            root.removeView(old)
+            hideOld()
         }
+        if (view != null) {
+            // Typing and open menus would cover it.
+            if (typing) endTyping()
+            root.addView(view.apply { setBackgroundColor(android.graphics.Color.BLACK) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        } else fullScreenWide = null
+        turnForVideo()
+        hideBars(view != null)
         window.decorView.keepScreenOn = view != null
+        if (view == null && rebuildLater) {
+            rebuildLater = false
+            rebuild()
+        }
+    }
+
+    override fun onFullScreenShape(wide: Boolean) {
+        fullScreenWide = wide
+        turnForVideo()
+    }
+
+    /** A wide video turns the screen on its side, even when the phone is set to stay upright. */
+    private fun turnForVideo() {
+        requestedOrientation = if (fullScreen != null && fullScreenWide == true) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    private var barsBefore = 0
+
+    @Suppress("DEPRECATION")
+    private fun hideBars(hidden: Boolean) {
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = if (hidden) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.apply {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (hidden) hide(WindowInsets.Type.systemBars()) else show(WindowInsets.Type.systemBars())
+            }
+            return
+        }
+        // Remembered the first time, because the theme decides whether the bars have dark icons.
+        if (hidden && window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY == 0) barsBefore = window.decorView.systemUiVisibility
+        window.decorView.systemUiVisibility = if (hidden) View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION else barsBefore
+    }
+
+    override fun onMedia(page: FullPage, media: Media?) {
+        if (media == null) {
+            if (page === player) {
+                player = null
+                MediaService.end()
+            }
+            return
+        }
+        // A tab that pauses says nothing about the one that plays.
+        if (page !== player && !media.playing) return
+        player = page
+        val tab = tabs.all.find { it.page === page }
+        val shown = when {
+            // The lock screen shows this to anyone.
+            tab?.private == true -> media.copy(title = "Private tab", artist = "", art = "")
+            else -> media.copy(title = media.title.ifBlank { tab?.title.orEmpty() }.ifBlank { "Playing" }, artist = media.artist.ifBlank { Address.display(tab?.url.orEmpty()) })
+        }
+        MediaService.show(this, shown, page::control)
     }
 
     // Coming and going
@@ -1209,6 +1529,7 @@ class MainActivity : Activity(), FullPageActivity {
 
     override fun onStop() {
         super.onStop()
+        reader?.pause()
         tabs.selected.page?.hidden()
         if (store.settings.sleepOnLeave) tabs.sleepOthers()
         tabs.save()
@@ -1264,9 +1585,14 @@ class MainActivity : Activity(), FullPageActivity {
         }
     }
 
-    private companion object {
-        const val FILES = 1
-        const val ROLE = 2
-        val SUGGEST = Any()
+    companion object {
+        /** Shows the tab that plays. The media notification sends this. */
+        const val SHOW_PLAYING = "com.bloodkite.browser.SHOW_PLAYING"
+        private const val AWAY = 100_000f
+        private const val FILES = 1
+        private const val ROLE = 2
+        private const val FROM_HOME = "home"
+        private val SUGGEST = Any()
+        private val UNDO = Any()
     }
 }

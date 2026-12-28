@@ -7,7 +7,8 @@ import com.bloodkite.browser.core.Engine
 /** Why a fast page can't stay in fast mode. */
 enum class SwitchReason { Password, Media, Crash }
 
-enum class Failure { NotFound, Offline, Insecure, Other }
+/** [NoHttps] is ours: the site only answers without encryption, and HTTPS-only mode is on. */
+enum class Failure { NotFound, Offline, Insecure, NoHttps, Other }
 
 /** What was under a long press. */
 data class Held(val link: String?, val image: String?)
@@ -18,6 +19,9 @@ interface Page {
     val view: View
     val canGoBack: Boolean
     val canGoForward: Boolean
+
+    /** Plays sound or video, so it must stay awake. */
+    val playing get() = false
 
     fun load(url: String)
     fun reload()
@@ -30,6 +34,9 @@ interface Page {
     fun findNext(forward: Boolean)
 
     fun setDesktop(on: Boolean)
+
+    /** Runs [script] in the page and hands over the text it returns, or null if it returned something else. */
+    fun ask(script: String, answer: (String?) -> Unit)
 
     /** Something to hand to [restore] later, or null if only the address matters. */
     fun save(): Bundle?

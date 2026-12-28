@@ -107,6 +107,8 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
             !online -> "You’re offline" to "Connect to Wi-Fi or mobile data, then try again."
             failure.failure == Failure.NotFound -> "No site at $site" to
                 if (near != null) "You’ve been to a site with nearly the same address. Did you mean this one?" else "Check the address for a typing mistake."
+            failure.failure == Failure.NoHttps -> "$site didn’t open securely" to
+                "HTTPS-only mode is on, and this site didn’t answer over https. Without it, others on the same network can see and change what you read and type on this site."
             failure.failure == Failure.Insecure -> "$site can’t prove who it is" to
                 "${failure.detail} Someone could be pretending to be this site, so it wasn’t opened."
             else -> "$site didn’t open" to "The site may be down or too busy. ${failure.detail}"
@@ -121,6 +123,8 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         list.addView(kit.row(kit.button("Try again", true, R.drawable.ic_rotate_cw) { on.go(failure.url) },
             if (failure.failure == Failure.NotFound && online) {
                 kit.button("Search for it") { on.go(store.settings.search.searchUrl(host)) }.apply { layoutParams = wrap().apply { marginStart = kit.dp(10) } }
+            } else if (failure.failure == Failure.NoHttps && online) {
+                kit.button("Open it anyway") { on.openWithoutHttps(failure.url) }.apply { layoutParams = wrap().apply { marginStart = kit.dp(10) } }
             } else null))
         if (failure.failure == Failure.NotFound && online) list.addView(kit.text("You’re online. Only this address failed.", 15f, colors.quiet).margins(top = 24))
         return scroll(list.apply { setPadding(kit.dp(20), kit.dp(56), kit.dp(20), kit.dp(20)) })
@@ -185,11 +189,7 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         tool(R.drawable.ic_share_2, "Share", web) { on.share(url) }
         sheet.addView(top)
 
-        fun entry(icon: Int, label: String, end: View? = null, click: () -> Unit) {
-            val item = kit.item(kit.icon(icon), label, end = end, height = 52) { on.closeOverlay(); click() }
-            item.setPadding(kit.dp(20), 0, kit.dp(20), 0)
-            sheet.addView(item)
-        }
+        fun entry(icon: Int, label: String, end: View? = null, click: () -> Unit) = sheet.entry(icon, label, end, click)
         entry(R.drawable.ic_plus, "New tab") { on.newTab(false) }
         entry(R.drawable.ic_hat_glasses, "New private tab") { on.newTab(true) }
         entry(R.drawable.ic_bookmark, "Bookmarks") { on.openScreen { bookmarks() } }
@@ -201,9 +201,10 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
                 if (on.engineOf(tab) == Engine.Fast) entry(R.drawable.ic_circle_play, "Switch to full mode") { on.switchEngine(tab, Engine.Full, false) }
                 else entry(R.drawable.ic_gauge, "Switch to fast mode") { on.switchEngine(tab, Engine.Fast, false) }
             }
-            entry(R.drawable.ic_globe, "Desktop site", if (tab.desktop) kit.icon(R.drawable.ic_check, color = colors.accent) else null) { on.toggleDesktop() }
+            entry(R.drawable.ic_layers, "More for this page", kit.icon(R.drawable.ic_chevron_right)) { on.openSheet { pageMenu(tab) } }
         }
         entry(R.drawable.ic_settings, "Settings") { on.openScreen { settings() } }
+        if (store.settings.clearOnQuit) entry(R.drawable.ic_power, "Quit") { on.quit() }
         val awake = on.tabs.all.count { it.page != null }
         val asleep = on.tabs.all.count { it.asleep }
         val memory = kit.text("", 15f, weight = 600)
@@ -212,6 +213,22 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         sheet.addView(kit.row(kit.text("$awake awake, $asleep asleep", 15f, colors.quiet).weight(1f), memory).apply { setPadding(kit.dp(20), kit.dp(14), kit.dp(20), 0) })
         return scroll(sheet)
     }
+
+    private fun LinearLayout.entry(icon: Int, label: String, end: View? = null, click: () -> Unit) {
+        val item = kit.item(kit.icon(icon), label, end = end, height = 52) { on.closeOverlay(); click() }
+        item.setPadding(kit.dp(20), 0, kit.dp(20), 0)
+        addView(item)
+    }
+
+    /** What is needed less often, so that the menu itself stays short. */
+    fun pageMenu(tab: Tab): View = scroll(kit.column().apply {
+        entry(R.drawable.ic_book_open, "Reader view") { on.openReader() }
+        entry(R.drawable.ic_globe, "Desktop site", if (tab.desktop) kit.icon(R.drawable.ic_check, color = colors.accent) else null) { on.toggleDesktop() }
+        // A shortcut would tell what a private tab was for.
+        if (!tab.private && on.canPin) entry(R.drawable.ic_house_plus, "Add to home screen") { on.addToHome() }
+        // Fast mode can't print.
+        if (tab.page?.engine == Engine.Full) entry(R.drawable.ic_printer, "Print or save as PDF") { on.print() }
+    })
 
     private fun memoryLine(app: Long, blood: Long): String =
         if (blood > 0) "App ${size(app)}, fast tabs ${size(blood)}" else "App ${size(app)}"
@@ -260,6 +277,10 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
             list.addView(kit.button(if (private) "Show $others ordinary tab${if (others == 1) "" else "s"}" else "Show $others private tab${if (others == 1) "" else "s"}",
                 icon = if (private) R.drawable.ic_layers else R.drawable.ic_hat_glasses) { on.showOtherKind() }.fill())
         }
+        if (!private && on.tabs.closed.isNotEmpty()) {
+            list.addView(kit.space(if (others > 0) 10 else 16))
+            list.addView(kit.button("Recently closed", icon = R.drawable.ic_undo_2) { on.openScreen { closed() } }.fill())
+        }
         val bar = kit.row(
             kit.button(if (private) "New private tab" else "New tab", true, R.drawable.ic_plus) { on.closeOverlay(); on.newTab(private) }.weight(1f),
             kit.button("Sleep others", icon = R.drawable.ic_moon) { on.sleepOthers() }.weight(1f).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = kit.dp(10) },
@@ -283,6 +304,16 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
     private fun body() = kit.column().apply { setPadding(kit.dp(20), 0, kit.dp(20), kit.dp(20)) }
 
     private fun empty(text: String) = kit.text(text, 17f, colors.quiet).apply { setPadding(0, kit.dp(32), 0, 0) }
+
+    fun closed(): View {
+        val list = body()
+        if (on.tabs.closed.isEmpty()) list.addView(empty("Tabs you close will be listed here."))
+        on.tabs.closed.forEach { (tab, _) ->
+            list.addView(kit.line())
+            list.addView(kit.item(kit.letter(mark(tab.url, tab.title), true), name(tab), "${Address.display(tab.url)}, closed ${ago(tab.usedAt)}", height = 60) { on.reopen(tab) })
+        }
+        return screen("Recently closed", scroll(list), if (on.tabs.closed.isEmpty()) null else kit.button("Clear") { on.forgetClosed() })
+    }
 
     fun bookmarks(): View {
         val list = body()
@@ -440,11 +471,14 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         toggle("Load images on Wi-Fi only", "In full mode. On mobile data, pages show no images.", s.imagesOnWifiOnly) { change { copy(imagesOnWifiOnly = it) } }
 
         section("Privacy")
+        toggle("HTTPS-only mode", "Opens the secure version of every site, and asks first if a site has none.", s.httpsOnly) { change { copy(httpsOnly = it) } }
+        toggle("Forget everything when I quit", "Adds Quit to the menu. It closes your tabs, clears history, cookies and saved files, and signs you out. Bookmarks and downloads stay.",
+            s.clearOnQuit) { change { copy(clearOnQuit = it) } }
         toggle("Keep history", "Used for suggestions. It never leaves this phone.", s.keepHistory) { change { copy(keepHistory = it) } }
         row("Clear browsing data", "History, cookies, saved files, or all of them.", kit.icon(R.drawable.ic_chevron_right)) { on.askClear() }
 
         section("About")
-        row("Bloodkite ${on.version()}", "An early test build. Uses the Blood Browser engine by Context.dev (MIT), Lucide icons (ISC) and the Atkinson Hyperlegible Next typeface (OFL).",
+        row("Bloodkite ${on.version()}", "An early test build. Uses the Blood Browser engine by Context.dev (MIT), Readability by Mozilla (Apache 2.0), Lucide icons (ISC) and the Atkinson Hyperlegible Next typeface (OFL).",
             kit.icon(R.drawable.ic_chevron_right)) { on.openScreen { licences() } }
         return screen("Settings", scroll(list))
     }
