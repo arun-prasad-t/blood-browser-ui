@@ -1,6 +1,6 @@
 //! Everything kept between runs, as JSON files in one folder.
 
-use crate::{site_of, EngineKind, SearchEngine};
+use crate::{site_of, EngineKind, SearchEngine, SwitchReason};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -11,6 +11,8 @@ use std::{
 
 const HISTORY_LIMIT: usize = 5000;
 const DOWNLOAD_LIMIT: usize = 200;
+/// How long a site stays in full mode by what was learned about it, in seconds.
+const LEARNED_FOR: u64 = 30 * 24 * 60 * 60;
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -29,7 +31,9 @@ pub enum Theme {
 pub struct Settings {
     pub search: SearchEngine,
     pub theme: Theme,
-    /// Engine for sites without a choice of their own.
+    /// Engine for sites without a choice of their own. The name on disk is new, because before Blood
+    /// became the default every settings file said `Full`.
+    #[serde(rename = "first_engine")]
     pub default_engine: EngineKind,
     /// From before the ad blocker was an extension: whether that one starts switched on.
     pub block_ads: bool,
@@ -46,7 +50,7 @@ impl Default for Settings {
         Self {
             search: SearchEngine::default(),
             theme: Theme::default(),
-            default_engine: EngineKind::Full,
+            default_engine: EngineKind::default(),
             block_ads: true,
             sleep_after_minutes: 10,
             memory_limit_mb: 1000,
@@ -101,6 +105,22 @@ pub struct SavedTab {
     pub scroll: f64,
 }
 
+/// A site that fast pages had to leave.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Learned {
+    pub reason: SwitchReason,
+    pub times: u32,
+    /// The last time, in seconds since 1970.
+    pub at: u64,
+}
+
+impl Learned {
+    fn holds(&self) -> bool {
+        self.reason.learned_after().is_some_and(|n| self.times >= n)
+            && !(self.reason.is_forgotten() && now().saturating_sub(self.at) > LEARNED_FOR)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suggestion {
     pub url: String,
@@ -116,6 +136,7 @@ pub struct Store {
     /// Oldest first.
     history: Vec<Visit>,
     sites: BTreeMap<String, EngineKind>,
+    learned: BTreeMap<String, Learned>,
     history_dirty: bool,
 }
 
@@ -132,6 +153,7 @@ impl Store {
             bookmarks: load(&dir, "bookmarks"),
             history: load(&dir, "history"),
             sites: load(&dir, "sites"),
+            learned: load(&dir, "learned"),
             downloads,
             history_dirty: false,
             dir,
@@ -148,22 +170,60 @@ impl Store {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return EngineKind::Full;
         }
-        site_of(url).and_then(|s| self.sites.get(&s).copied()).unwrap_or(self.settings.default_engine)
+        let Some(site) = site_of(url) else { return self.settings.default_engine };
+        match self.sites.get(&site) {
+            Some(choice) => *choice,
+            None if self.learned.get(&site).is_some_and(Learned::holds) => EngineKind::Full,
+            None => self.settings.default_engine,
+        }
     }
 
     pub fn site_choice(&self, url: &str) -> Option<EngineKind> {
         self.sites.get(&site_of(url)?).copied()
     }
 
+    /// A choice that is the same as the default isn't kept.
     pub fn remember_engine(&mut self, url: &str, engine: EngineKind) -> io::Result<()> {
         let Some(site) = site_of(url) else { return Ok(()) };
-        self.sites.insert(site, engine);
-        save(&self.dir, "sites", &self.sites)
+        self.forget_engine(&site)?;
+        if engine != self.settings.default_engine {
+            self.sites.insert(site, engine);
+            save(&self.dir, "sites", &self.sites)?;
+        }
+        Ok(())
     }
 
+    /// Forgets what the person chose for the site, and what was learned about it.
     pub fn forget_engine(&mut self, site: &str) -> io::Result<()> {
-        self.sites.remove(site);
-        save(&self.dir, "sites", &self.sites)
+        if self.sites.remove(site).is_some() {
+            save(&self.dir, "sites", &self.sites)?;
+        }
+        if self.learned.remove(site).is_some() {
+            save(&self.dir, "learned", &self.learned)?;
+        }
+        Ok(())
+    }
+
+    /// A fast page of this site had to move to full mode. Never call it for private tabs.
+    pub fn learn(&mut self, url: &str, reason: SwitchReason) -> io::Result<()> {
+        let Some(site) = site_of(url).filter(|_| reason.learned_after().is_some()) else { return Ok(()) };
+        let old = self.learned.get(&site);
+        if old.is_some_and(|l| l.reason == SwitchReason::Password) {
+            return Ok(());
+        }
+        let times = old.map_or(0, |l| l.times).saturating_add(1);
+        self.learned.insert(site, Learned { reason, times, at: now() });
+        save(&self.dir, "learned", &self.learned)
+    }
+
+    /// Whether people sign in there, so far as we know.
+    pub fn asks_password(&self, url: &str) -> bool {
+        site_of(url).and_then(|s| self.learned.get(&s)).is_some_and(|l| l.reason == SwitchReason::Password)
+    }
+
+    /// Sites that open in full mode because fast pages had to leave them.
+    pub fn learned(&self) -> impl Iterator<Item = (&String, SwitchReason)> {
+        self.learned.iter().filter(|(site, l)| l.holds() && !self.sites.contains_key(*site)).map(|(site, l)| (site, l.reason))
     }
 
     pub fn sites(&self) -> &BTreeMap<String, EngineKind> {
@@ -353,15 +413,56 @@ mod tests {
         s.visit("https://b.example/", "B");
         s.visit("https://a.example/", "");
         s.toggle_bookmark("https://b.example/", "B").unwrap();
-        s.remember_engine("https://www.a.example/x", EngineKind::Fast).unwrap();
+        s.remember_engine("https://www.a.example/x", EngineKind::Full).unwrap();
         s.flush().unwrap();
 
         let s = Store::open(&dir).unwrap();
         let history: Vec<_> = s.history().map(|v| (v.title.as_str(), v.count)).collect();
         assert_eq!(history, [("A", 2), ("B", 1)]);
         assert!(s.is_bookmarked("https://b.example/"));
-        assert_eq!(s.engine_for("https://a.example/other"), EngineKind::Fast);
-        assert_eq!(s.engine_for("https://c.example/"), EngineKind::Full);
+        assert_eq!(s.engine_for("https://a.example/other"), EngineKind::Full);
+        assert_eq!(s.engine_for("https://c.example/"), EngineKind::Fast);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_from_before_blood_was_the_default_get_the_new_one() {
+        let dir = temp("older");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"default_engine":"Full","keep_history":false}"#).unwrap();
+        let mut s = Store::open(&dir).unwrap();
+        assert_eq!((s.settings.default_engine, s.settings.keep_history), (EngineKind::Fast, false));
+        s.settings.default_engine = EngineKind::Full;
+        s.save_settings().unwrap();
+        assert_eq!(Store::open(&dir).unwrap().settings.default_engine, EngineKind::Full);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sites_that_fast_pages_had_to_leave_are_learned() {
+        let dir = temp("learned");
+        let mut s = Store::open(&dir).unwrap();
+        let (bank, film) = ("https://bank.example/login", "https://film.example/");
+        s.learn(bank, SwitchReason::Password).unwrap();
+        s.learn(film, SwitchReason::Media).unwrap();
+        s.learn("https://down.example/", SwitchReason::Failed).unwrap();
+        assert_eq!(s.engine_for("https://bank.example/"), EngineKind::Full);
+        assert_eq!(s.engine_for(film), EngineKind::Fast);
+        s.learn(film, SwitchReason::Media).unwrap();
+
+        let mut s = Store::open(&dir).unwrap();
+        assert_eq!(s.engine_for(film), EngineKind::Full);
+        assert!(s.asks_password(bank) && !s.asks_password(film));
+        assert_eq!(s.learned().count(), 2);
+        // A month later only the site with the password is still known.
+        for l in s.learned.values_mut() {
+            l.at -= LEARNED_FOR + 1;
+        }
+        assert_eq!((s.engine_for(film), s.engine_for(bank)), (EngineKind::Fast, EngineKind::Full));
+        // The person's word counts more.
+        s.remember_engine(bank, EngineKind::Fast).unwrap();
+        assert_eq!(s.engine_for(bank), EngineKind::Fast);
+        assert!(s.sites().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

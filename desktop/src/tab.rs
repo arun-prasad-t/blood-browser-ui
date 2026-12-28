@@ -1,8 +1,8 @@
 //! One tab: where it is, what it shows, and which engine holds it.
 
 use crate::full::TabId;
-use blood_engine::{DialogKind, PageId};
-use bloodkite_core::{site_of, EngineKind, SavedTab};
+use blood_engine::{Cookie, DialogKind, PageId};
+use bloodkite_core::{site_of, EngineKind, SavedTab, SwitchReason};
 use eframe::egui::{CursorIcon, TextureHandle};
 use std::time::Instant;
 use wry::WebView;
@@ -17,12 +17,8 @@ pub enum View {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
-    /// Fast mode met a video and waits for a choice.
-    Video,
-    /// Now in full mode because the page asks for a password.
-    Password,
-    /// Now in full mode because fast mode couldn't show the page.
-    Broke,
+    /// The page moved to full mode by itself.
+    Moved(SwitchReason),
     /// The person changed the mode. Holds whether the site keeps it.
     Changed { remembered: bool },
 }
@@ -59,6 +55,11 @@ pub struct Tab {
     pub engine: EngineKind,
     /// A mode for one site that lasts as long as this tab.
     pub only_here: Option<(String, EngineKind)>,
+    /// Someone may be signing in, which can lead over several sites. The tab stays in full mode until
+    /// the person asks for an address.
+    pub signing_in: bool,
+    /// Cookies from the fast page, for the full one that takes its place.
+    pub carried: Vec<Cookie>,
     pub view: View,
     pub loading: bool,
     pub error: Option<String>,
@@ -99,6 +100,8 @@ impl Tab {
             private,
             engine: EngineKind::Full,
             only_here: None,
+            signing_in: false,
+            carried: Vec::new(),
             view: View::None,
             loading: false,
             error: None,
@@ -204,6 +207,10 @@ impl Trail {
     pub fn can(&self, by: i64) -> bool {
         let to = self.at as i64 + by;
         to >= 0 && to < self.urls.len() as i64
+    }
+
+    pub fn has_been_to(&self, site: &str) -> bool {
+        self.urls.iter().any(|u| site_of(u).as_deref() == Some(site))
     }
 
     /// The person asked for an address.

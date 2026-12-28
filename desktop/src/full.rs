@@ -5,7 +5,7 @@ use crate::{
     shortcuts,
     theme::Palette,
 };
-use blood_engine::{free_path, safe_name};
+use blood_engine::{free_path, safe_name, Cookie};
 use eframe::egui;
 use std::{
     hash::{BuildHasher, RandomState},
@@ -80,6 +80,8 @@ pub struct Setup<'a> {
     pub addons: &'a Addons,
     /// The add-on whose own page this is.
     pub own: Option<String>,
+    /// From the fast page that this one takes the place of.
+    pub cookies: &'a [Cookie],
 }
 
 pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Events, setup: Setup) -> wry::Result<WebView> {
@@ -183,8 +185,35 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
     }
     let view = builder.build_as_child(window)?;
     setup.addons.block(&view, private, setup.url);
+    // On a Mac this waits for the system inside our own event loop, which nobody has tried yet.
+    if !cfg!(target_os = "macos") && !setup.cookies.is_empty() {
+        carry(&view, setup.url, setup.cookies);
+    }
     setup.addons.plan(tab, setup.own, private).start(&view, setup.url);
     Ok(view)
+}
+
+/// Gives the view a fast page's cookies, so that a basket or a session outlives the switch. A site that
+/// full mode already knows keeps its own: those may hold a sign-in.
+fn carry(view: &WebView, url: &str, cookies: &[Cookie]) {
+    use wry::cookie::{time::OffsetDateTime, SameSite};
+    if !view.cookies_for_url(url).is_ok_and(|known| known.is_empty()) {
+        return;
+    }
+    for c in cookies {
+        // The library takes one leading dot away, and without any the cookie wouldn't reach subdomains.
+        let domain = if c.domain.starts_with('.') { format!(".{}", c.domain) } else { c.domain.clone() };
+        let mut cookie = wry::cookie::Cookie::build((c.name.clone(), c.value.clone())).domain(domain).path(c.path.clone()).http_only(c.http_only).secure(c.secure);
+        if let Some(at) = c.expires.and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok()) {
+            cookie = cookie.expires(at);
+        }
+        cookie = match c.same_site.as_deref() {
+            Some("Strict") => cookie.same_site(SameSite::Strict),
+            Some("None") => cookie.same_site(SameSite::None),
+            _ => cookie.same_site(SameSite::Lax),
+        };
+        let _ = view.set_cookie(&cookie.build());
+    }
 }
 
 /// Selects a match in the page. The count comes back as [`FullEvent::Found`].

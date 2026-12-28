@@ -1,4 +1,4 @@
-use crate::{process, DialogKind, Download, Event, Frame, Modifiers, MouseButton, Need, PageId};
+use crate::{process, Cookie, DialogKind, Download, Event, Frame, Modifiers, MouseButton, Need, PageId};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
@@ -9,10 +9,15 @@ use std::{
     process::Child,
     sync::{mpsc, Arc, Mutex, MutexGuard},
     thread,
+    time::{Duration, Instant},
 };
 
+/// See [`Engine::stuck`].
+const WATCHED_FOR: Duration = Duration::from_secs(20);
 const WORLD: &str = "app";
 const PAGE_SCRIPT: &str = include_str!("page.js");
+const NEEDS_SCRIPT: &str = include_str!("needs.js");
+const GRAPHICS_SCRIPT: &str = include_str!("graphics.js");
 
 pub struct Options {
     pub program: PathBuf,
@@ -67,6 +72,8 @@ enum Pending {
     Pointer(PageId, f64, f64),
     Find(PageId),
     Copy,
+    Pulse(PageId),
+    Cookies(mpsc::Sender<Vec<Cookie>>),
     /// A world for a script, if the page has none with that name yet.
     World(PageId, String),
 }
@@ -84,8 +91,14 @@ struct Page {
     /// Sent once the page is attached.
     waiting: Vec<(&'static str, Value, Option<Pending>)>,
     visible: bool,
-    /// A picture was asked for and hasn't come.
-    capturing: bool,
+    /// When a picture was asked for that hasn't come.
+    capturing: Option<Instant>,
+    /// When the page was asked whether it still answers, and hasn't.
+    pulse: Option<Instant>,
+    /// When it last loaded something or was pressed, which is when it may get stuck.
+    active: Option<Instant>,
+    /// A dialog is open, which stops the page.
+    dialog: bool,
     /// Something changed since that picture was asked for.
     stale: bool,
     wheel: Option<(f64, f64, f64, f64)>,
@@ -167,6 +180,8 @@ impl Engine {
             ("Inspector.enable", json!({}), None),
             ("Runtime.addBinding", json!({ "name": "appTell", "executionContextName": WORLD }), None),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": PAGE_SCRIPT, "worldName": WORLD }), None),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": NEEDS_SCRIPT, "worldName": WORLD }), None),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": GRAPHICS_SCRIPT }), None),
             ("Network.setBlockedURLs", json!({ "urls": blocked }), None),
             ("Emulation.setDeviceMetricsOverride", metrics(width, height, scale), None),
         ];
@@ -295,6 +310,7 @@ impl Engine {
             "button": button_name(Some(button)), "buttons": if down { button_bit(button) } else { 0 },
             "clickCount": clicks, "modifiers": modifiers.bits() });
         s.page_send(page, "Input.dispatchMouseEvent", params, None);
+        s.pressed(page);
         s.capture(page);
     }
 
@@ -318,6 +334,7 @@ impl Engine {
         s.page_send(page, "Input.dispatchKeyEvent", params, None);
         let up = json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": number, "modifiers": modifiers.bits() });
         s.page_send(page, "Input.dispatchKeyEvent", up, None);
+        s.pressed(page);
         s.capture(page);
     }
 
@@ -363,12 +380,56 @@ impl Engine {
 
     pub fn answer_dialog(&self, page: PageId, accept: bool, text: &str) {
         let mut s = self.lock();
+        if let Some(p) = s.pages.get_mut(&page) {
+            p.dialog = false;
+            (p.capturing, p.pulse) = (p.capturing.map(|_| Instant::now()), p.pulse.map(|_| Instant::now()));
+        }
         s.page_send(page, "Page.handleJavaScriptDialog", json!({ "accept": accept, "promptText": text }), None);
         s.capture(page);
     }
 
     pub fn cancel_download(&self, id: &str) {
         self.lock().send("Browser.cancelDownload", json!({ "guid": id }), None, None);
+    }
+
+    /// Visible pages that haven't answered for `limit`, and whether it's worth asking again in a second.
+    /// Pages are only watched for a while after they loaded something or were pressed.
+    pub fn stuck(&self, limit: Duration) -> (Vec<PageId>, bool) {
+        let mut s = self.lock();
+        let watched = |p: &Page| p.active.is_some_and(|at| at.elapsed() < WATCHED_FOR);
+        let ready: Vec<_> = s.pages.iter().filter(|(_, p)| p.visible && !p.dialog && !p.session.is_empty()).map(|(id, _)| *id).collect();
+        let (mut stuck, mut again) = (Vec::new(), false);
+        for id in ready {
+            let page = &s.pages[&id];
+            let since = page.capturing.into_iter().chain(page.pulse).min();
+            if since.is_some_and(|at| at.elapsed() >= limit) {
+                stuck.push(id);
+            } else if page.pulse.is_none() && watched(page) {
+                s.page_send(id, "Runtime.evaluate", json!({ "expression": "0" }), Some(Pending::Pulse(id)));
+                s.pages.get_mut(&id).expect("just seen").pulse = Some(Instant::now());
+                again = true;
+            } else {
+                again |= since.is_some();
+            }
+        }
+        (stuck, again)
+    }
+
+    /// The cookies that `host` gets, of private pages or of normal ones. Waits a moment for the answer, which
+    /// doesn't come from the page, so it may even hang.
+    pub fn cookies(&self, host: &str, private: bool) -> Vec<Cookie> {
+        let (sender, answer) = mpsc::channel();
+        {
+            let mut s = self.lock();
+            let mut params = json!({});
+            if private {
+                let Some(context) = s.private_context.clone().filter(|c| !c.is_empty()) else { return Vec::new() };
+                params["browserContextId"] = context.into();
+            }
+            s.send("Storage.getCookies", params, None, Some(Pending::Cookies(sender)));
+        }
+        let all = answer.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+        all.into_iter().filter(|c| is_for(&c.domain, host)).collect()
     }
 
     /// Forgets the cookies of normal pages.
@@ -394,6 +455,26 @@ impl Drop for Engine {
 
 fn metrics(width: u32, height: u32, scale: f64) -> Value {
     json!({ "width": width.max(1), "height": height.max(1), "deviceScaleFactor": scale, "mobile": false })
+}
+
+fn is_for(domain: &str, host: &str) -> bool {
+    match domain.strip_prefix('.') {
+        Some(domain) => host == domain || host.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.')),
+        None => host == domain,
+    }
+}
+
+fn cookie(c: &Value) -> Cookie {
+    Cookie {
+        name: text(&c["name"]),
+        value: text(&c["value"]),
+        domain: text(&c["domain"]),
+        path: text(&c["path"]),
+        expires: c["expires"].as_f64().filter(|e| *e > 0.0).map(|e| e as i64),
+        http_only: c["httpOnly"] == true,
+        secure: c["secure"] == true,
+        same_site: c["sameSite"].as_str().map(String::from),
+    }
 }
 
 fn button_name(button: Option<MouseButton>) -> &'static str {
@@ -441,6 +522,12 @@ impl Shared {
         }
     }
 
+    fn pressed(&mut self, id: PageId) {
+        if let Some(page) = self.pages.get_mut(&id) {
+            page.active = Some(Instant::now());
+        }
+    }
+
     fn emit(&self, event: Event) {
         let _ = self.events.send(event);
         (self.wake)();
@@ -471,11 +558,11 @@ impl Shared {
     /// Asks for a picture, unless one is on its way. Then another follows it.
     fn capture(&mut self, id: PageId) {
         let Some(page) = self.pages.get_mut(&id) else { return };
-        if page.capturing || !page.visible || page.session.is_empty() {
+        if page.capturing.is_some() || !page.visible || page.session.is_empty() {
             page.stale = true;
             return;
         }
-        page.capturing = true;
+        page.capturing = Some(Instant::now());
         page.stale = false;
         if let Some((x, y, dx, dy)) = page.wheel.take() {
             let params = json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy });
@@ -561,7 +648,7 @@ impl Shared {
             }
             Pending::Picture(id) => {
                 let page = self.pages.get_mut(&id)?;
-                page.capturing = false;
+                page.capturing = None;
                 if page.stale {
                     self.capture(id);
                 }
@@ -589,6 +676,10 @@ impl Shared {
                     self.page_send(id, "Runtime.evaluate", json!({ "expression": script, "contextId": context }), None);
                     self.capture(id);
                 }
+            }
+            Pending::Pulse(id) => self.pages.get_mut(&id)?.pulse = None,
+            Pending::Cookies(to) => {
+                let _ = to.send(result["cookies"].as_array().map_or_else(Vec::new, |all| all.iter().map(cookie).collect()));
             }
             Pending::Copy => {
                 let copied = text(&result["result"]["value"]);
@@ -619,6 +710,9 @@ impl Shared {
 
     fn page_event(&mut self, id: PageId, method: &str, params: &Value) -> Option<(PageId, String)> {
         let page = self.pages.get_mut(&id)?;
+        if matches!(method, "Page.frameStartedLoading" | "Page.frameNavigated" | "Page.frameStoppedLoading") {
+            page.active = Some(Instant::now());
+        }
         match method {
             "Page.frameStartedLoading" if params["frameId"] == *page.main_frame => self.emit(Event::Loading { page: id, on: true }),
             "Page.frameStoppedLoading" if params["frameId"] == *page.main_frame => {
@@ -663,7 +757,7 @@ impl Shared {
                 }
             }
             "Page.screencastFrame" => {
-                let skip = page.capturing || !page.visible;
+                let skip = page.capturing.is_some() || !page.visible;
                 self.page_send(id, "Page.screencastFrameAck", json!({ "sessionId": params["sessionId"] }), None);
                 if !skip {
                     return params["data"].as_str().map(|d| (id, d.to_string()));
@@ -676,6 +770,7 @@ impl Shared {
                     Some("beforeunload") => DialogKind::LeavePage,
                     _ => DialogKind::Alert,
                 };
+                page.dialog = true;
                 self.emit(Event::Dialog { page: id, kind, message: text(&params["message"]), input: text(&params["defaultPrompt"]) });
             }
             "Network.loadingFailed" => {
@@ -727,7 +822,14 @@ impl Shared {
         let number = |name: &str| payload[name].as_f64().unwrap_or(0.0);
         match payload["kind"].as_str() {
             Some("needs") => {
-                let need = if payload["need"] == "password" { Need::Password } else { Need::Media };
+                let need = match payload["need"].as_str() {
+                    Some("password") => Need::Password,
+                    Some("media") => Need::Media,
+                    Some("graphics") => Need::Graphics,
+                    Some("check") => Need::Check,
+                    Some("blank") => Need::Blank,
+                    _ => return,
+                };
                 self.emit(Event::Needs { page, need });
             }
             Some("scroll") => self.emit(Event::Scrolled { page, y: number("y") }),
@@ -846,6 +948,12 @@ fn decode(data: &str) -> Option<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookies_go_to_their_own_hosts() {
+        assert!(is_for("shop.example", "shop.example") && is_for(".shop.example", "shop.example") && is_for(".shop.example", "www.shop.example"));
+        assert!(!is_for("shop.example", "www.shop.example") && !is_for(".shop.example", "workshop.example"));
+    }
 
     #[test]
     fn download_names_stay_in_the_folder() {

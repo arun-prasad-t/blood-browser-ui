@@ -19,6 +19,10 @@ use std::{
 };
 use wry::WebContext;
 
+/// How long a page may keep us waiting for an answer. Blood ends a script after about five seconds and
+/// leaves the page half done, so this has to be a good deal shorter.
+const PATIENCE: Duration = Duration::from_secs(3);
+
 /// Lists and settings, shown in place of the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sheet {
@@ -175,6 +179,9 @@ impl App {
                 app.tabs.push(Tab::restored(id, tab));
             }
             app.current = current.min(app.tabs.len().saturating_sub(1));
+            for i in 0..app.tabs.len() {
+                app.tabs[i].engine = app.wanted_engine(i, &app.tabs[i].url);
+            }
         }
         for text in open {
             app.open_text(&text);
@@ -359,6 +366,7 @@ impl App {
     }
 
     fn go(&mut self, index: usize, url: &str) {
+        self.tabs[index].signing_in = false;
         let engine = self.wanted_engine(index, url);
         self.tabs[index].trail.load(url);
         self.load(index, url, engine);
@@ -501,13 +509,20 @@ impl App {
 
     /// Opens the same address in the other engine.
     fn use_mode(&mut self, index: usize, engine: EngineKind, notice: Option<Notice>) {
-        let tab = &mut self.tabs[index];
-        tab.error = None;
-        if tab.engine != engine {
+        self.tabs[index].error = None;
+        if self.tabs[index].engine != engine {
+            let tab = &self.tabs[index];
+            let host = addons::host_of(&tab.url);
+            // Only this way round: what full mode knows must not reach the unaudited engine.
+            let carried = match (&self.fast, tab.page()) {
+                (Some(fast), Some(_)) if engine == EngineKind::Full && !host.is_empty() => fast.engine.cookies(&host, tab.private),
+                _ => Vec::new(),
+            };
             // The new page scrolls to where the old one was.
             self.sleep(index);
             let tab = &mut self.tabs[index];
             tab.engine = engine;
+            tab.carried = carried;
             tab.loading = true;
             tab.blocked = 0;
         }
@@ -516,20 +531,38 @@ impl App {
         self.unsaved = true;
     }
 
+    /// Moves a fast page to full mode, unless the person asked for fast mode here in spite of the reason.
     fn switch_to_full(&mut self, index: usize, reason: SwitchReason) {
         let tab = &mut self.tabs[index];
         if tab.engine == EngineKind::Full {
             return;
         }
-        if !reason.is_automatic() {
-            tab.notice = Some(Notice::Video);
+        let site = site_of(&tab.url);
+        let insisted = matches!((&tab.only_here, &site), (Some((s, EngineKind::Fast)), Some(site)) if s == site);
+        if insisted && reason != SwitchReason::Crash {
             return;
         }
-        if let Some(site) = site_of(&tab.url) {
-            tab.only_here = Some((site, EngineKind::Full));
+        tab.only_here = site.map(|s| (s, EngineKind::Full));
+        tab.signing_in |= reason == SwitchReason::Password;
+        if !tab.private {
+            let kept = self.store.learn(&self.tabs[index].url, reason);
+            self.keep(kept);
         }
-        let notice = if reason == SwitchReason::Password { Notice::Password } else { Notice::Broke };
-        self.use_mode(index, EngineKind::Full, Some(notice));
+        self.use_mode(index, EngineKind::Full, Some(Notice::Moved(reason)));
+    }
+
+    /// Moves the page in front to full mode if it has been busy for so long that it seems frozen.
+    fn leave_stuck_pages(&mut self, ctx: &egui::Context) {
+        let Some(fast) = &self.fast else { return };
+        let (stuck, again) = fast.engine.stuck(PATIENCE);
+        if again {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        for page in stuck {
+            if let Some(index) = self.tabs.iter().position(|t| t.page() == Some(page)) {
+                self.switch_to_full(index, SwitchReason::Slow);
+            }
+        }
     }
 
     // Events
@@ -547,19 +580,38 @@ impl App {
         if tab.url == url {
             return;
         }
-        let moved_site = site_of(&tab.url) != site_of(&url);
+        let site = site_of(&url);
+        let moved_site = site_of(&tab.url) != site;
+        let known = site.as_ref().is_some_and(|s| tab.trail.has_been_to(s));
+        let from = tab.url.clone();
         tab.trail.changed(&url);
         tab.url = url.clone();
         self.unsaved = true;
         if !moved_site {
             return;
         }
-        self.tabs[index].notice = None;
-        // Following a link keeps the mode, unless the person chose another one for the new site.
-        let choice = self.store.site_choice(&url).filter(|_| self.fast_available());
-        if choice.is_some_and(|c| c != self.tabs[index].engine && self.wanted_engine(index, &url) == c) {
-            self.tabs[index].scroll = 0.0;
-            self.use_mode(index, choice.expect("checked"), None);
+        let wanted = self.wanted_engine(index, &url);
+        let tab = &mut self.tabs[index];
+        if tab.engine == EngineKind::Full && wanted == EngineKind::Fast {
+            if tab.signing_in || self.store.asks_password(&from) {
+                tab.signing_in = true;
+                if known && !tab.private {
+                    // Back from another site's sign-in page, so here the person has an account as well.
+                    let kept = self.store.learn(&url, SwitchReason::Password);
+                    self.keep(kept);
+                }
+                return;
+            }
+            // The page moved here a moment ago and full mode was sent on to another address of the site.
+            if matches!(tab.notice, Some(Notice::Moved(_))) && tab.noticed.elapsed() < Duration::from_secs(10) {
+                tab.only_here = site.map(|s| (s, EngineKind::Full));
+                return;
+            }
+        }
+        tab.notice = None;
+        if wanted != tab.engine {
+            tab.scroll = 0.0;
+            self.use_mode(index, wanted, None);
         }
     }
 
@@ -703,6 +755,13 @@ impl App {
                     }
                 }
                 Event::LoadFailed { page, url, error } => {
+                    // Full mode reaches some sites that Blood can't, and says better what is wrong with the others.
+                    // It has no more to offer offline, or when an extension stopped the page.
+                    let hopeless = ["NAME_NOT_RESOLVED", "INTERNET_DISCONNECTED", "BLOCKED_BY_CLIENT"].iter().any(|e| error.contains(e));
+                    if let Some(index) = self.tabs.iter().position(|t| t.page() == Some(page)).filter(|_| !hopeless) {
+                        self.tabs[index].url = url.clone();
+                        self.switch_to_full(index, SwitchReason::Failed);
+                    }
                     if let Some(tab) = self.by_page(page) {
                         tab.loading = false;
                         tab.url = url;
@@ -741,13 +800,14 @@ impl App {
                 }
                 Event::Needs { page, need } => {
                     let Some(index) = self.tabs.iter().position(|t| t.page() == Some(page)) else { continue };
-                    // The person may have asked for fast mode here in spite of the password field.
-                    let tab = &self.tabs[index];
-                    let insisted = matches!((&tab.only_here, site_of(&tab.url)), (Some((s, EngineKind::Fast)), Some(site)) if *s == site);
-                    let reason = if need == Need::Password { SwitchReason::Password } else { SwitchReason::Media };
-                    if !insisted {
-                        self.switch_to_full(index, reason);
-                    }
+                    let reason = match need {
+                        Need::Password => SwitchReason::Password,
+                        Need::Media => SwitchReason::Media,
+                        Need::Graphics => SwitchReason::Graphics,
+                        Need::Check => SwitchReason::Check,
+                        Need::Blank => SwitchReason::Blank,
+                    };
+                    self.switch_to_full(index, reason);
                 }
                 Event::NewPage { page, url } => {
                     let private = self.by_page(page).is_some_and(|t| t.private);
@@ -984,7 +1044,7 @@ impl App {
             Do::Go(url) => {
                 self.sheet = None;
                 self.address = Address::default();
-                        self.go(self.current, &url);
+                self.go(self.current, &url);
                 self.focus_page();
             }
             Do::Open { url, private, behind } => self.open(&url, private, behind),
@@ -993,21 +1053,20 @@ impl App {
             Do::Mode { engine, remember, notice } => {
                 let url = self.tab().url.clone();
                 if remember {
-                    self.tab_mut().only_here = None;
                     let kept = self.store.remember_engine(&url, engine);
                     self.keep(kept);
-                } else if let Some(site) = site_of(&url) {
-                    self.tab_mut().only_here = Some((site, engine));
                 }
+                self.tab_mut().only_here = site_of(&url).map(|site| (site, engine));
                 self.use_mode(self.current, engine, Some(notice));
             }
             Do::UndoMode => {
                 let url = self.tab().url.clone();
                 let Some(site) = site_of(&url) else { return };
-                if self.store.site_choice(&url) == Some(EngineKind::Full) {
+                if !self.tab().private {
                     let kept = self.store.forget_engine(&site);
                     self.keep(kept);
                 }
+                self.tab_mut().signing_in = false;
                 self.tab_mut().only_here = Some((site, EngineKind::Fast));
                 self.use_mode(self.current, EngineKind::Fast, None);
             }
@@ -1217,6 +1276,7 @@ impl App {
     pub fn logic(&mut self, ctx: &egui::Context) {
         self.take_full_events();
         self.take_fast_events(ctx);
+        self.leave_stuck_pages(ctx);
         let tabs = self.addon_tabs();
         self.addons.with(|h| h.set_tabs(tabs));
         self.sample = self.meter.get();
@@ -1252,9 +1312,8 @@ impl App {
         } else if self.unsaved {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
-        if matches!(self.tab().notice, Some(Notice::Changed { .. })) {
-            // Only confirms what the person just did, so it leaves by itself.
-            let left = Duration::from_secs(12).saturating_sub(self.tab().noticed.elapsed());
+        if self.tab().notice.is_some() {
+            let left = Duration::from_secs(10).saturating_sub(self.tab().noticed.elapsed());
             if left.is_zero() {
                 self.tab_mut().notice = None;
             } else {
@@ -1422,6 +1481,7 @@ impl App {
             return;
         }
         let bounds = full::rect(self.area, scale);
+        let carried = std::mem::take(&mut tab.carried);
         let own = self.addons.owner(&tab.url);
         let setup = full::Setup {
             tab: tab.id,
@@ -1432,6 +1492,7 @@ impl App {
             downloads: &self.downloads,
             addons: &self.addons,
             own: own.clone(),
+            cookies: &carried,
         };
         match full::open(frame, &mut self.context, &self.events, setup) {
             Ok(view) => {
@@ -1470,7 +1531,7 @@ impl App {
             return;
         }
         let bounds = full::rect(Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0)), 1.0);
-        let setup = full::Setup { tab: 0, url: "about:blank", private: false, bounds, scroll: 0.0, downloads: &self.downloads, addons: &self.addons, own: None };
+        let setup = full::Setup { tab: 0, url: "about:blank", private: false, bounds, scroll: 0.0, downloads: &self.downloads, addons: &self.addons, own: None, cookies: &[] };
         if let Ok(view) = full::open(frame, &mut self.context, &self.events, setup) {
             let _ = view.set_visible(false);
             let _ = view.clear_all_browsing_data();

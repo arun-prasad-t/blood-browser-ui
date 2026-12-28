@@ -163,6 +163,11 @@ fn passwords_media_and_failures_are_reported() {
     live.wait("password", |e| (e == Event::Needs { page: login, need: Need::Password }).then_some(()));
     let video = live.engine.open(setup(&format!("{base}/video"), false, 1.0));
     live.wait("media", |e| (e == Event::Needs { page: video, need: Need::Media }).then_some(()));
+    live.engine.navigate(video, &format!("{base}/one"));
+    live.title("/one new");
+    let cookies = live.engine.cookies("127.0.0.1", false);
+    assert_eq!(cookies.iter().map(|c| (c.name.as_str(), c.value.as_str())).collect::<Vec<_>>(), [("a", "b")]);
+    assert!(live.engine.cookies("other.example", false).is_empty());
     let bad = live.engine.open(setup("http://127.0.0.1:1/", false, 1.0));
     live.wait("failure", |e| matches!(e, Event::LoadFailed { page, .. } if page == bad).then_some(()));
 }
