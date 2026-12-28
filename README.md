@@ -2,8 +2,10 @@
 
 A light web browser for Android, Windows, macOS and Linux, with two engines inside.
 
-- **Full mode** uses the web engine that comes with your system, so every site works. Pages open this way unless you choose otherwise.
-- **Fast mode** uses [Blood Browser](https://github.com/context-dot-dev/blood-browser), a small engine that needs much less memory. You turn it on for a tab or a site.
+- **Fast mode** uses [Blood Browser](https://github.com/context-dot-dev/blood-browser), a small engine that needs much less memory. Pages open this way.
+- **Full mode** uses the web engine that comes with your system, so every site works. A page that asks for a password, plays video, checks for bots or is too demanding moves here by itself, and a small message says so.
+
+The next site opens in fast mode again. You can also choose the mode for a site yourself.
 
 > [!NOTE]
 > This is an early test version. The builds aren't signed by a developer account, and the Blood engine has had no security audit.
@@ -47,8 +49,9 @@ All versions, with checksums, are on the [releases page](https://github.com/arun
 
 ## What to know
 
-- Fast mode plays no video or sound. Pages with a password field always open in full mode.
-- The two modes keep separate cookies, so changing the mode can sign you out of a site.
+- Fast mode plays no video or sound, and some pages look wrong in it. The button next to the address, or the menu on Android, changes the mode.
+- A site that asked for a password opens in full mode from then on. Settings lists these sites.
+- The two modes keep separate cookies. Those from fast mode go along the first time a site moves to full mode.
 - On Android, extensions need a recent Android System WebView to change pages. With an older one they can only block.
 - Blockers that watch each request, such as uBlock Origin, work fully in fast mode and on Windows, nearly fully on Android, and only in part in full mode on Linux and macOS.
 

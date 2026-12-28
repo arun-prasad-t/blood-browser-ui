@@ -2,6 +2,27 @@
 
 The newest version comes first. The text of a version is also shown with its release.
 
+## 0.1.16 (28 December 2026)
+
+**Video**
+
+- Fast mode notices more video players and bot checks, such as those of the Internet Archive, Dailymotion and Vimeo, and moves to full mode for them. The same goes for music that starts when you press play.
+- A link that leads straight to a film or a sound plays it, where fast mode showed an empty page.
+- On Android, a video that you tapped plays by itself after the move to full mode.
+- On Linux, the package now asks for a missing part (`gstreamer1.0-plugins-bad`), without which many video sites didn't play.
+
+## 0.1.15 (28 December 2026)
+
+**Blood comes first**
+
+- Pages open in fast mode, with the Blood engine, on Android, Linux and Macs with Apple silicon. You no longer have to turn it on.
+- A page that asks for a password, plays video, checks for bots, draws in 3D, freezes or stays blank moves to full mode by itself. A small message says why.
+- The next site opens in fast mode again. Sites where you may be signed in stay in full mode, and Settings lists them.
+- Your basket and other cookies go along when a site moves to full mode for the first time.
+- Blood 0.1.10. On Android it now keeps its cookies when you close the app.
+- On Android, pages open in full mode when a screen reader is on.
+- Extensions no longer lose what a page tells them while they are still starting.
+
 ## 0.1.14 (28 December 2026)
 
 The first release for every system, with one version number for all of them. It is an early test version.

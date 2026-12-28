@@ -24,7 +24,7 @@ Version: $version
 Architecture: $deb
 Maintainer: Bloodkite developers <noreply@example.com>
 Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, libgl1, libegl1, libxkbcommon-x11-0, libxkbcommon0, libx11-xcb1, libxcursor1, libxi6, libxrandr2, fontconfig
-Recommends: gstreamer1.0-plugins-good, gstreamer1.0-libav
+Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav
 Conflicts: light-browser, flitwing
 Replaces: light-browser, flitwing
 Section: web

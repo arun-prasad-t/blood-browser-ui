@@ -8,7 +8,7 @@ use crate::{
     theme::{self, bold, icon},
 };
 use blood_engine::DialogKind;
-use bloodkite_core::{site_of, EngineKind};
+use bloodkite_core::{site_of, EngineKind, SwitchReason};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, Event, EventFilter, FontId, Frame, Key, Layout, Margin, Panel, PointerButton, Rect, RichText,
     Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, Role,
@@ -273,13 +273,11 @@ impl App {
         Panel::bottom("notice").show_separator_line(false).frame(strip(c.selected)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(40.0);
-                let source = if notice == Notice::Video { icon::play() } else { icon::info() };
+                let source = if notice == Notice::Moved(SwitchReason::Media) { icon::play() } else { icon::info() };
                 ui.add(theme::image(source, 22.0, c.text));
                 let signed = "If you were signed in here, you may need to sign in again.";
                 let (title, more) = match &notice {
-                    Notice::Video => ("Fast mode can't play video".to_string(), "Full mode uses more memory and plays everything.".to_string()),
-                    Notice::Password => ("Switched to full mode to sign in".into(), "Fast mode is too new to trust with passwords.".into()),
-                    Notice::Broke => ("Switched to full mode".into(), format!("Fast mode couldn't show this page. {signed}")),
+                    Notice::Moved(reason) => (reason.told().to_string(), String::new()),
                     Notice::Changed { remembered } => {
                         let mode = if self.tab().engine == EngineKind::Full { "full" } else { "fast" };
                         let how = if *remembered { format!("{site} always opens in {mode} mode") } else { format!("This tab is in {mode} mode") };
@@ -287,23 +285,11 @@ impl App {
                     }
                 };
                 ui.label(RichText::new(title).font(bold(15.0)));
-                ui.label(RichText::new(more).size(14.0));
-                let full = |remember| Do::Mode { engine: EngineKind::Full, remember, notice: Notice::Changed { remembered: remember } };
-                match notice {
-                    Notice::Video => {
-                        if button(ui, "Play in full mode", true, &c).clicked() {
-                            self.todo.push(full(false));
-                        }
-                        if !self.tab().private && button(ui, "Always for this site", false, &c).clicked() {
-                            self.todo.push(full(true));
-                        }
-                    }
-                    _ if self.tab().engine == EngineKind::Full && self.fast_available() => {
-                        if button(ui, "Back to fast mode", false, &c).clicked() {
-                            self.todo.push(Do::UndoMode);
-                        }
-                    }
-                    _ => {}
+                if !more.is_empty() {
+                    ui.label(RichText::new(more).size(14.0));
+                }
+                if self.tab().engine == EngineKind::Full && self.fast_available() && button(ui, "Back to fast mode", false, &c).clicked() {
+                    self.todo.push(Do::UndoMode);
                 }
                 if icon_button(ui, icon::close(), 36.0, "Dismiss", c.text, true).clicked() {
                     self.tab_mut().notice = None;

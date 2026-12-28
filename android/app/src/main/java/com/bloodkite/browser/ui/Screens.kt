@@ -30,6 +30,7 @@ import com.bloodkite.browser.addons.Channel
 import com.bloodkite.browser.addons.Collection
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Engine
+import com.bloodkite.browser.core.SwitchReason
 import com.bloodkite.browser.core.SearchEngine
 import com.bloodkite.browser.core.Settings
 import com.bloodkite.browser.core.Suggestion
@@ -619,10 +620,14 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
 
         section("Fast mode")
         if (on.blood.supported) {
-            toggle("Open sites in fast mode", "Uses the light Blood engine. It’s early: some pages look wrong, video doesn’t play, and its security hasn’t been checked by outsiders. Pages that ask for a password always open in full mode.",
+            toggle("Open sites in fast mode", "Uses the light Blood engine. A page that asks for a password, plays video or is too demanding moves to full mode by itself. Blood is early: some pages look wrong, and its security hasn’t been checked by outsiders.",
                 s.defaultEngine == Engine.Fast) { change { copy(defaultEngine = if (it) Engine.Fast else Engine.Full) } }
-            store.sites().forEach { (site, engine) ->
-                row(site, if (engine == Engine.Fast) "Always in fast mode" else "Always in full mode",
+            val chosen = store.sites().mapValues { if (it.value == Engine.Fast) "Always in fast mode" else "Always in full mode" }
+            val learned = store.learned().mapValues {
+                if (it.value == SwitchReason.Password) "In full mode, because you may be signed in there" else "In full mode for now, because fast mode couldn’t handle it"
+            }
+            (chosen + learned).forEach { (site, mode) ->
+                row(site, mode,
                     kit.iconButton(R.drawable.ic_x, "Forget the choice for $site", 20, colors.quiet) { store.forgetEngine(site); on.refreshOverlay() }, null)
             }
         } else {

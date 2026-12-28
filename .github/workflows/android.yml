@@ -2,9 +2,9 @@ name: Android
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml, Cargo.lock, "android/**", "crates/android/**", "crates/extensions/**", "extensions/**", .github/workflows/android.yml]
+    paths: [Cargo.toml, Cargo.lock, "android/**", "crates/android/**", "crates/blood-engine/shared/**", "crates/extensions/**", "extensions/**", .github/workflows/android.yml]
   pull_request:
-    paths: [Cargo.toml, Cargo.lock, "android/**", "crates/android/**", "crates/extensions/**", "extensions/**", .github/workflows/android.yml]
+    paths: [Cargo.toml, Cargo.lock, "android/**", "crates/android/**", "crates/blood-engine/shared/**", "crates/extensions/**", "extensions/**", .github/workflows/android.yml]
   workflow_dispatch:
   workflow_call:
 permissions:

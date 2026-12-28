@@ -3,11 +3,11 @@
 # as `blood-browser`, together with its licences.
 #   blood.sh linux-x64|linux-arm64|macos-arm64 <folder>
 set -eu
-version=v0.1.7
+version=v0.1.10
 case $1 in
-  linux-x64) sum=9b4f425b56801e6cf6234fe4f994e86ba3ef34db5d5bcaafad609bacd8451a92 ;;
-  linux-arm64) sum=9c9751bedce233304ae591d06f2c14b8f20b29e76fce7d68342c128dcd52dc37 ;;
-  macos-arm64) sum=3f3c688a82b9e5d8a9ccac3527bd3e7efe093ec60612c343b53726ec07afa96e ;;
+  linux-x64) sum=ca9978631a81d82d1b215e20eb1fd1a107f9c2c6b62b557aa9a5fa0f0bb3935f ;;
+  linux-arm64) sum=3e0bc0e6de89835a481aade9590164dd2eca7d0588b5fc16350fa3e549a45c92 ;;
+  macos-arm64) sum=7ecca510968035dc7af325599f9804355d610cca325acb6c4e7e5211bdd0c181 ;;
   *) echo "Unknown platform: $1" >&2; exit 1 ;;
 esac
 notices=2ef435368d05f715096a22e47b72403b9463c4f77eb0a943deffbf5bb77ee3f6

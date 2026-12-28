@@ -47,6 +47,23 @@ pub enum Event {
 pub enum Need {
     Password,
     Media,
+    Graphics,
+    Check,
+    Blank,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    /// Starts with a dot if subdomains get it too.
+    pub domain: String,
+    pub path: String,
+    /// In seconds since 1970. `None` lasts until the browser closes.
+    pub expires: Option<i64>,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

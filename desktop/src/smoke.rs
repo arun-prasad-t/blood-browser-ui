@@ -5,7 +5,7 @@ use crate::{
     app::{App, Do},
     tab::Notice,
 };
-use bloodkite_core::EngineKind;
+use bloodkite_core::{EngineKind, SwitchReason};
 use eframe::egui;
 use std::{
     io::{Read, Write},
@@ -29,6 +29,34 @@ const OURS: &str = r#"<!doctype html><title>Loading</title><style>body{backgroun
       document.title = ['Ours', loaded.join(), css(document.querySelector('.ad-banner')).display, css(document.querySelector('#shown')).display, window.said,
         link.search, location.search, css(document.documentElement).filter.slice(0, 6)].join(' ');
     }, 1500)</script>"#;
+/// Pages that fast mode must leave by itself, and why. The address says what each is.
+const MOVES: [(&str, SwitchReason, &str); 10] = [
+    ("password", SwitchReason::Password, "<input type=password>"),
+    ("video", SwitchReason::Media, "<video controls width=300 height=200></video>"),
+    // Players that a look at the page's own elements doesn't find.
+    ("component", SwitchReason::Media, "<h1>Film</h1><div id=d></div><script>onload=()=>setTimeout(()=>{d.attachShadow({mode:'open'}).innerHTML='<p><video controls width=300 height=200>'},900)</script>"),
+    ("closed", SwitchReason::Media, "<h1>Film</h1><div id=d></div><script>let s=d.attachShadow({mode:'closed'});s.innerHTML='<video width=300 height=200>';setTimeout(()=>s.firstChild.play().catch(()=>{}),900)</script>"),
+    ("embed", SwitchReason::Media, "<h1>Film</h1><iframe allow='autoplay; encrypted-media' width=300 height=200 src=/data></iframe>"),
+    ("hidden-check", SwitchReason::Check, "<h1>One moment</h1><div style='height:65px'><input type=hidden name=cf-turnstile-response></div>"),
+    ("check", SwitchReason::Check, "<h1>Are you a robot?</h1>"),
+    ("graphics", SwitchReason::Graphics, "<canvas id=c width=400 height=300></canvas><script>c.getContext('webgl')</script>"),
+    ("blank", SwitchReason::Blank, "<div></div>"),
+    ("busy", SwitchReason::Slow, "<h1>Busy</h1><script>if(/blood/i.test(navigator.userAgent))setTimeout(()=>{for(;;);},500)</script>"),
+];
+
+/// The answer to a request for one of [`MOVES`]. The title tells which cookie came with it, and only
+/// fast pages are given one.
+fn moving(request: &str) -> Option<String> {
+    let path = request.split(' ').nth(1)?.strip_prefix("/move-")?;
+    let (name, _, body) = MOVES.iter().find(|(name, ..)| *name == path)?;
+    let blood = request.to_lowercase().split("user-agent:").nth(1).and_then(|r| r.lines().next()).is_some_and(|agent| agent.contains("blood"));
+    let status = if blood && *name == "check" { "403 Forbidden" } else { "200 OK" };
+    let cookie = if blood { "Set-Cookie: basket=full; HttpOnly; Path=/; Max-Age=999\r\n" } else { "" };
+    let sent = if request.contains("basket=full") { " with basket" } else { "" };
+    let page = format!("<!doctype html><title>{name}{sent}</title>{body}");
+    Some(format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()))
+}
+
 const OURS_WORK: &str = "Ours plain none block no ?a=1 ?keep=1 invert";
 
 /// What the test add-on puts in the page's title when all of it works.
@@ -69,6 +97,10 @@ enum Stage {
     Popup(EngineKind),
     /// Our own extensions.
     Ours(EngineKind),
+    /// A page of [`MOVES`], by its place there.
+    Move(usize),
+    /// A link to another site: from the page of [`MOVES`], back in fast mode, or not while signing in.
+    Leave(usize),
     /// Time for a screenshot from outside.
     Hold(EngineKind),
 }
@@ -83,7 +115,12 @@ impl Smoke {
                 std::thread::spawn(move || {
                     let mut request = [0; 4096];
                     let size = stream.read(&mut request).unwrap_or(0);
-                    let text = String::from_utf8_lossy(&request[..size]).to_lowercase();
+                    let text = String::from_utf8_lossy(&request[..size]);
+                    if let Some(answer) = moving(&text) {
+                        let _ = stream.write_all(answer.as_bytes());
+                        return;
+                    }
+                    let text = text.to_lowercase();
                     let body = match &request {
                         r if r.starts_with(b"GET /data") => "data",
                         r if r.starts_with(b"GET /ours") => OURS,
@@ -103,12 +140,21 @@ impl Smoke {
         Ok(Self { url, stage: Stage::Start, since: Instant::now(), addon_done: Vec::new() })
     }
 
+    /// Opens a page of [`MOVES`] under another host name than the other pages, as if for the first time.
+    fn start_move(&self, app: &mut App, i: usize) {
+        let _ = app.store.forget_engine("127.0.0.1");
+        let _ = app.store.forget_engine("localhost");
+        app.tab_mut().only_here = None;
+        app.todo.push(Do::Go(format!("{}move-{}", self.url.replace("localhost", "127.0.0.1"), MOVES[i].0)));
+    }
+
     pub fn step(&mut self, app: &mut App, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(100));
         let tab = app.tab();
         let next = match self.stage {
             Stage::Start => {
                 app.todo.push(Do::Go(self.url.clone()));
+                app.todo.push(Do::Mode { engine: EngineKind::Full, remember: false, notice: Notice::Changed { remembered: false } });
                 Some(Stage::Load(EngineKind::Full))
             }
             Stage::Load(engine) => {
@@ -145,9 +191,39 @@ impl Smoke {
                     app.todo.push(Do::Mode { engine: EngineKind::Fast, remember: false, notice: Notice::Changed { remembered: false } });
                     return Stage::Load(EngineKind::Fast);
                 }
+                if engine == EngineKind::Fast {
+                    self.start_move(app, 0);
+                    return Stage::Move(0);
+                }
                 app.quit();
                 std::process::exit(0);
             }),
+            Stage::Move(i) => {
+                let (name, reason, _) = MOVES[i];
+                // The cookie must come along the first time. After that full mode knows the site.
+                let title = if i == 0 { format!("{name} with basket") } else { name.to_string() };
+                (tab.engine == EngineKind::Full && tab.notice == Some(Notice::Moved(reason)) && tab.title.starts_with(&title) && !tab.loading).then(|| {
+                    println!("A page moves to full mode by itself: {name}");
+                    // Too soon after the switch it would look like a redirect of the same site.
+                    app.tab_mut().noticed -= Duration::from_secs(20);
+                    if let Some(view) = app.tab().full() {
+                        let _ = view.evaluate_script(&format!("location.href = {:?}", self.url));
+                    }
+                    Stage::Leave(i)
+                })
+            }
+            Stage::Leave(i) => {
+                let engine = if MOVES[i].1 == SwitchReason::Password { EngineKind::Full } else { EngineKind::Fast };
+                (tab.title == "Smoke test" && !tab.loading && tab.engine == engine).then(|| {
+                    if i + 1 == MOVES.len() {
+                        println!("Links to other sites go back to fast mode");
+                        app.quit();
+                        std::process::exit(0);
+                    }
+                    self.start_move(app, i + 1);
+                    Stage::Move(i + 1)
+                })
+            }
             Stage::Adding(engine) => (app.addons.scripts_age > 0).then(|| {
                 app.todo.push(Do::Go(format!("{}addon", self.url)));
                 Stage::Addon(engine)
@@ -185,8 +261,9 @@ impl Smoke {
         } else if self.since.elapsed() > Duration::from_secs(45) {
             let tab = app.tab();
             println!(
-                "Stuck at {:?}: address {}, title {:?}, loading {}, error {:?}, found {}, picture {}",
+                "Stuck at {:?} in {:?} mode: address {}, title {:?}, loading {}, error {:?}, found {}, picture {}",
                 self.stage,
+                tab.engine,
                 tab.url,
                 tab.title,
                 tab.loading,

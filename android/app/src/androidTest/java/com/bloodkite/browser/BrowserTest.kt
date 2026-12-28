@@ -67,6 +67,9 @@ class BrowserTest {
     /** Everything asked for, as it came. Requests sent right after each other can arrive in another order. */
     private val requests = CopyOnWriteArrayList<String>()
 
+    /** Paths that the Blood engine asked for. */
+    private val fromBlood = CopyOnWriteArrayList<String>()
+
     private val pages = mapOf(
         "/one" to """<title>Page one</title><h1>First page</h1><p>needle in a haystack, another needle</p><a href="/two">Go to two</a>""",
         "/two" to "<title>Page two</title><h1>Second page</h1>",
@@ -83,6 +86,16 @@ class BrowserTest {
             <button onclick="this.textContent='Pressed';fetch('/pressed?yes');setTimeout(()=>fetch('/height?'+this.offsetHeight),500)">Press</button><a href="/two">Go to two</a>${"<p>line of text</p>".repeat(80)}<h2>The end</h2>""",
         "/password" to "<title>Sign in page</title><h1>Sign in</h1><input type=password>",
         "/video" to "<title>Video page</title><h1>Film</h1><video controls width=300 height=200 src=/none.mp4></video>",
+        "/basket" to "<title>Basket</title><h1>Basket</h1><video controls width=300 height=200 src=/none.mp4></video><script>document.title='Basket '+(/basket=1/.test(document.cookie)?'kept':'lost')</script>",
+        "/pick" to "<title>Pick page</title><style>a{display:block;height:100vh}</style><a href=/watch>Watch</a>",
+        "/watch" to """<title>Watch page</title><h1>Film</h1><div id=d></div><script>
+            document.getElementById('d').attachShadow({mode:'open'}).innerHTML='<div><video controls autoplay playsinline width=300 height=200 src=/red.webm></video></div>';
+            const v=document.getElementById('d').shadowRoot.querySelector('video');
+            if(!/blood/.test(navigator.userAgent))setInterval(()=>fetch('/state?'+[v.paused?'paused':'playing','page',v.currentTime.toFixed(1)]),300)</script>""",
+        "/robot" to "<title>Robot page</title><h1>Are you a robot?</h1>",
+        "/blank" to "<title>Blank page</title><div></div>",
+        "/busy" to "<title>Busy page</title><h1>Busy</h1><script>if(/blood/.test(navigator.userAgent))setTimeout(()=>{for(;;);},500)</script>",
+        "/away" to "<title>Away page</title><h1>Another site</h1>",
         "/article" to "<title>Kites at dusk</title><nav><a href=/one>Home</a></nav><article><h1>Kites at dusk</h1>${(1..9).joinToString("") {
             "<p>Paragraph $it goes on for long enough to look like the real text of an article, with commas, clauses, and more words than a menu would ever hold in one single place on a page.</p>" }}<p><a href=/two>Go to two</a></p></article>",
         "/film" to """<title>Film page</title><style>body{margin:0;height:100vh;background:#fff}video{width:100%}video:fullscreen{width:100%;height:100%}</style>
@@ -112,8 +125,14 @@ class BrowserTest {
                         s.use {
                             val reader = s.getInputStream().bufferedReader()
                             val target = reader.readLine().split(' ')[1]
-                            while (reader.readLine().isNotEmpty()) Unit
                             val path = target.substringBefore('?')
+                            var blood = false
+                            while (true) {
+                                val line = reader.readLine()
+                                if (line.isEmpty()) break
+                                if (line.startsWith("user-agent:", true) && "blood" in line) blood = true
+                            }
+                            if (blood) fromBlood += path
                             asked[path] = Uri.decode(target.substringAfter('?', ""))
                             requests += Uri.decode(target)
                             val body = pages[path]?.let { if ("ADS" in it) it.replace("ADS", "$otherAddress:${server.localPort}") else it }?.let { "<!doctype html><meta name=viewport content='width=device-width'>$it" }.orEmpty().toByteArray()
@@ -126,12 +145,14 @@ class BrowserTest {
                                 s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=notes.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".toByteArray())
                                 return@use
                             }
-                            s.getOutputStream().write("HTTP/1.1 ${if (path in pages) "200 OK" else "404 Not Found"}\r\nContent-Type: text/html\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
+                            s.getOutputStream().write("HTTP/1.1 ${if (blood && path == "/robot") "403 Forbidden" else if (path in pages) "200 OK" else "404 Not Found"}\r\n${if (blood && path == "/basket") "Set-Cookie: basket=1; Path=/\r\n" else ""}Content-Type: text/html\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
                         }
                     }
                 }
             }
         }
+        // Most tests look at what a web view shows. Those of fast mode ask for it.
+        app.store.settings = app.store.settings.copy(defaultEngine = Engine.Full)
         device.wakeUp()
         device.executeShellCommand("wm dismiss-keyguard")
         // Android explains the whole screen once, on top of it.
@@ -305,6 +326,8 @@ class BrowserTest {
         assumeTrue("This WebView is too old for private tabs", FullPage.privateTabsSupported())
         open("/cookie")
         page("Cookie none")
+        // Until then the menu has Stop in its place.
+        until("The page finished loading") { onMain { top()?.progress == 100 } }
         menu("Reload")
         page("Cookie seen=yes")
         val before = app.store.history().size
@@ -377,20 +400,80 @@ class BrowserTest {
         picture("fast-scrolled")
     }
 
-    @Test fun j_fastModeHandsPasswordsAndVideoOver() {
+    /** Waits until the page of [path] is open in full mode, which it got to by itself. */
+    private fun movedToFull(path: String, title: String, message: String) {
+        asked.clear()
+        fromBlood.clear()
+        app.store.forgetEngine("127.0.0.1")
+        open(path)
+        find(By.text(message), 40)
+        assertTrue("Fast mode had the page first", path in fromBlood)
+        picture("moved-${path.drop(1)}")
+        page(title)
+    }
+
+    @Test fun j_demandingPagesMoveToFullModeByThemselves() {
         assumeTrue("No Blood engine for this processor", app.blood.supported)
+        app.store.settings = app.store.settings.copy(defaultEngine = Engine.Fast)
+        // Full mode doesn't know this site yet, so the cookie of the fast page comes along.
+        onMain { android.webkit.CookieManager.getInstance().removeAllCookies(null) }
         open("/two")
-        page("Page two")
-        app.store.rememberEngine(base, Engine.Fast)
-        open("/video")
-        find(By.text("Play in full mode"), 30)
-        picture("fast-video")
-        find(By.text("Play in full mode")).click()
-        page("Video page")
-        open("/password")
-        find(By.text(java.util.regex.Pattern.compile("This page asks for a password.*")), 30)
-        page("Sign in page")
-        picture("fast-password")
+        until("Pages open in fast mode") { fast { it.pictureBytes > 0 } }
+        movedToFull("/basket", "Basket kept", "Switched to full mode to play video and sound")
+        movedToFull("/password", "Sign in page", "Switched to full mode to keep your sign-in safe")
+        assertEquals("The site is remembered after a sign-in page", Engine.Full, app.store.engineFor(base))
+        movedToFull("/robot", "Robot page", "Switched to full mode because this site turns fast mode away")
+        movedToFull("/blank", "Blank page", "Switched to full mode because fast mode couldn’t show this page")
+        movedToFull("/busy", "Busy page", "Switched to full mode because this page is demanding")
+        // Later tests look at the cookies of the same site, and each move brings those of fast mode along.
+        onMain {
+            app.blood.forget()
+            android.webkit.CookieManager.getInstance().removeAllCookies(null)
+        }
+    }
+
+    @Test fun jb_aTappedVideoPlaysInFullModeWithoutAnotherTap() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        app.store.settings = app.store.settings.copy(defaultEngine = Engine.Fast)
+        asked.clear()
+        app.store.forgetEngine("127.0.0.1")
+        open("/pick")
+        until("The page is drawn in fast mode") { "/pick" in fromBlood && fast { it.pictureBytes > 0 } }
+        Thread.sleep(1500)
+        device.click(device.displayWidth / 2, device.displayHeight / 2)
+        page("Watch page")
+        assertTrue("Fast mode had the page first", "/watch" in fromBlood)
+        until("The film plays by itself") { film().first == "playing" && film().third > 0.5f }
+        app.store.forgetEngine("127.0.0.1")
+        // A film's own address needs no page around it, and fast mode would only download it.
+        fromBlood.clear()
+        open("/red.webm")
+        until("The film opens in full mode") { device.hasObject(By.clazz("android.webkit.WebView")) && "/red.webm" in requests }
+        assertTrue("/red.webm" !in fromBlood)
+        picture("film-alone")
+    }
+
+    @Test fun ja_linksToOtherSitesGoBackToFastMode() {
+        assumeTrue("No Blood engine for this processor", app.blood.supported)
+        app.store.settings = app.store.settings.copy(defaultEngine = Engine.Fast)
+        val other = "http://$otherAddress:${server.localPort}/away"
+        for ((path, fastAfter) in listOf("/video" to true, "/password" to false)) {
+            app.store.forgetEngine("127.0.0.1")
+            app.store.forgetEngine(otherAddress)
+            open(path)
+            until("$path moved to full mode", 40) { device.hasObject(By.clazz("android.webkit.WebView")) }
+            page(if (fastAfter) "Video page" else "Sign in page")
+            // Right after the switch it would pass for a redirect of the same site.
+            Thread.sleep(10_500)
+            fromBlood.clear()
+            onMain { top()!!.evaluateJavascript("location.href='$other'", null) }
+            if (fastAfter) until("The next site opens in fast mode") { "/away" in fromBlood && fast { it.pictureBytes > 0 } }
+            else {
+                page("Away page")
+                assertTrue("The tab stays in full mode while someone signs in", "/away" !in fromBlood)
+            }
+        }
+        app.store.forgetEngine(otherAddress)
     }
 
     private fun <T> onMain(run: () -> T): T {
@@ -500,6 +583,8 @@ class BrowserTest {
         assertTrue("The tab is still listed", device.wait(Until.gone(By.desc("Close Kept page")), 5000))
         // The list can be longer than the screen after the other tests.
         repeat(6) { if (!device.hasObject(By.text("Recently closed"))) device.swipe(device.displayWidth / 2, device.displayHeight * 6 / 10, device.displayWidth / 2, device.displayHeight / 5, 20) }
+        // A press on a list that still moves only stops it.
+        Thread.sleep(1000)
         find(By.text("Recently closed")).click()
         find(By.text("Kept page"))
         picture("closed")

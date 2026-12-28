@@ -54,7 +54,7 @@ interface FullPageActivity {
     fun onMedia(page: FullPage, media: Media?)
 
     /** A tab for a window the page opens, or null to refuse it. */
-    fun newWindow(): WebView?
+    fun newWindow(small: Boolean): WebView?
     fun closeWindow(view: WebView)
 
     /** The process that draws every full page is gone. */
@@ -89,6 +89,16 @@ class FullPage(
     private val phoneAgent: String
     private var desktop = false
     private var failed = false
+
+    /**
+     * The next page may play sound by itself, because it is there for a tap in fast mode. Set it before the page is
+     * loaded: `onPageStarted` comes too late for the page's own first try.
+     */
+    var playsAtOnce = false
+        set(value) {
+            field = value
+            if (value) view.settings.mediaPlaybackRequiresUserGesture = false
+        }
 
     /** The address this view is on its way to. */
     private var pending = ""
@@ -306,7 +316,8 @@ class FullPage(
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             silent()
-            if (Address.site(url) != site) view.settings.mediaPlaybackRequiresUserGesture = true
+            if (Address.site(url) != site) view.settings.mediaPlaybackRequiresUserGesture = !playsAtOnce
+            playsAtOnce = false
             site = Address.site(url)
             failed = false
             pending = url
@@ -362,7 +373,7 @@ class FullPage(
 
         override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
             if (!isUserGesture) return false
-            (resultMsg.obj as WebView.WebViewTransport).webView = on.newWindow() ?: return false
+            (resultMsg.obj as WebView.WebViewTransport).webView = on.newWindow(isDialog) ?: return false
             resultMsg.sendToTarget()
             return true
         }

@@ -83,6 +83,11 @@ object Address {
 
     fun isWeb(url: String): Boolean = url.startsWith("http://", true) || url.startsWith("https://", true)
 
+    private val media = Regex("(?i)https?://[^/?#]+/[^?#]*\\.(mp4|m4v|webm|mov|ogv|mp3|m4a|aac|oga|ogg|opus|flac|wav)([?#].*)?")
+
+    /** Whether [url] names a film or a sound itself, not a page about it. */
+    fun isMedia(url: String): Boolean = media.matches(url)
+
     /** What the address bar shows for a page while it isn't being edited. */
     fun display(url: String): String = site(url)?.let { site ->
         val port = runCatching { URI(url).port }.getOrDefault(-1)

@@ -36,6 +36,10 @@ pages and carries messages. In full mode that needs a WebView with isolated worl
 them. With an older one only blocking works, and the Extensions screen says so. Extensions get pages of their own at
 `https://moz-extension.<number>`, which the app answers itself, so nothing is sent.
 
-Known limits: no video or audio, no pinch zoom, bars fixed to the screen scroll away with the page, screen readers
-can't read fast pages, and cookies are forgotten when the app closes. The engine's security is unaudited, so pages with
-a password field always move to full mode.
+Known limits: no video or audio, no pinch zoom, bars fixed to the screen scroll away with the page, and screen
+readers can't read fast pages, so with one switched on pages open in full mode. The engine's security is unaudited, so
+pages with a password field always move to full mode.
+
+Pages open in fast mode first. `crates/blood-engine/shared/needs.js`, which the desktop app has too, notices what fast mode
+can't handle, and `core/SwitchReason.kt` says what follows. The cookies of a fast page go along to full mode if that has
+none for the site yet, never the other way.

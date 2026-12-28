@@ -44,6 +44,9 @@ android {
         }
     }
 
+    // The scripts that tell what fast mode can't handle, which the desktop app has as well.
+    sourceSets["main"].assets.srcDir("../../crates/blood-engine/shared")
+
     // The Blood engine is a program, not a library. Android only runs programs that were installed
     // from the APK as files named lib*.so, so they must be extracted.
     packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += "**/libblood.so" } }

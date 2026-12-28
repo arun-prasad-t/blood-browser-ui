@@ -22,6 +22,18 @@ class Tab(val private: Boolean, var url: String = "", var title: String = "") {
     /** The person's choice for this tab alone. It ends when the tab goes to another site. */
     var engine: Engine? = null
     var desktop = false
+
+    /** Someone may be signing in, which can lead over several sites. The tab stays in full mode until they ask for an address. */
+    var signingIn = false
+
+    /** When the page last moved to full mode by itself. */
+    var movedAt = Long.MIN_VALUE / 2
+
+    /** Someone tapped a video in fast mode, so it plays in full mode without a second tap. */
+    var playsAtOnce = false
+
+    /** Every site this tab has been to. */
+    val sites = HashSet<String>()
     var progress = 100
     var failure: Failed? = null
     var notice: Notice? = null
@@ -55,8 +67,8 @@ class Tab(val private: Boolean, var url: String = "", var title: String = "") {
         var answered = false
     }
 
-    /** Shown above the address bar after a tab changed engines. */
-    enum class Notice { FullOnce, FullAlways, FullForPassword, FullAfterCrash, FastOnce, FastAlways, MediaInFast }
+    /** Shown above the address bar after someone changed the engine. */
+    enum class Notice { FullOnce, FullAlways, FastOnce, FastAlways }
 }
 
 /** The open tabs, and which of them are awake. */
@@ -167,6 +179,8 @@ class Tabs(private val store: Store) {
     fun sleep(tab: Tab) {
         val page = tab.page ?: return
         tab.state = page.save()
+        // The tab may be in full mode only because someone was signing in. It has to wake up there.
+        if (page.engine == Engine.Full) tab.engine = Engine.Full
         tab.page = null
         tab.progress = 100
         page.destroy()

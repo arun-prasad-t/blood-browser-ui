@@ -5,7 +5,7 @@ use crate::{
     app::{file_name, App, Do, Sheet},
     theme::{bold, icon, Palette},
 };
-use bloodkite_core::{now, site_of, DownloadState, EngineKind, SearchEngine, Theme};
+use bloodkite_core::{now, site_of, DownloadState, EngineKind, SwitchReason, SearchEngine, Theme};
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo, Role};
 use std::path::Path;
 
@@ -355,22 +355,24 @@ impl App {
         if available {
             ui.label(
                 RichText::new(
-                    "Fast mode uses a small, new engine: far less memory, but no video, and some sites break. \
-                     Full mode uses the web engine of your system.",
+                    "Pages open in fast mode, with the small and new Blood engine. A page that asks for a password, plays \
+                     video or is too demanding moves to full mode by itself, which uses the web engine of your system.",
                 )
                 .size(14.0)
                 .color(c.quiet),
             );
-            setting(ui, &c, "Open new sites in fast mode", "You can change it per site with the button next to the address bar.", |ui| {
+            setting(ui, &c, "Open sites in fast mode", "You can change it per site with the button next to the address bar.", |ui| {
                 let mut on = s.default_engine == EngineKind::Fast;
-                toggle(ui, &mut on, "Open new sites in fast mode", &c);
+                toggle(ui, &mut on, "Open sites in fast mode", &c);
                 s.default_engine = if on { EngineKind::Fast } else { EngineKind::Full };
             });
-            let sites: Vec<_> = self.store.sites().iter().map(|(s, e)| (s.clone(), *e)).collect();
-            for (site, engine) in sites {
-                let mode = if engine == EngineKind::Fast { "Always opens in fast mode" } else { "Always opens in full mode" };
+            let chosen = |e| if e == EngineKind::Fast { "Always opens in fast mode" } else { "Always opens in full mode" };
+            let mut sites: Vec<_> = self.store.sites().iter().map(|(s, e)| (s.clone(), chosen(*e))).collect();
+            let learned = |r| if r == SwitchReason::Password { "Opens in full mode, because you may be signed in there" } else { "Opens in full mode for now, because fast mode couldn't handle it" };
+            sites.extend(self.store.learned().map(|(s, r)| (s.clone(), learned(r))));
+            for (site, mode) in sites {
                 let mut forget = false;
-                setting(ui, &c, &site, mode, |ui| forget = icon_button(ui, icon::close(), 36.0, "Forget this choice", c.text, true).clicked());
+                setting(ui, &c, &site, mode, |ui| forget = icon_button(ui, icon::close(), 36.0, "Forget this", c.text, true).clicked());
                 if forget {
                     if let Err(e) = self.store.forget_engine(&site) {
                         self.say(format!("Couldn't save: {e}"));

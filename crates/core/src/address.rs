@@ -106,6 +106,14 @@ pub fn site_of(url: &str) -> Option<String> {
     Some(host.strip_prefix("www.").unwrap_or(host).to_string())
 }
 
+const MEDIA: [&str; 13] = ["mp4", "m4v", "webm", "mov", "ogv", "mp3", "m4a", "aac", "oga", "ogg", "opus", "flac", "wav"];
+
+/// Whether the address names a film or a sound itself, not a page about it.
+pub fn is_media(url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else { return false };
+    url.path().rsplit_once('.').is_some_and(|(_, kind)| MEDIA.iter().any(|m| kind.eq_ignore_ascii_case(m)))
+}
+
 /// `(host, rest)` for showing an address with the host emphasised.
 pub fn display_host(url: &str) -> (String, String) {
     match Url::parse(url) {

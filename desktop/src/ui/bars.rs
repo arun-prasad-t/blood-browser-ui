@@ -216,9 +216,9 @@ impl App {
         let hint = if !self.fast_available() {
             "This page uses the system's web engine. Fast mode isn't available on this computer yet.".to_string()
         } else if full {
-            "This page uses the system's web engine. Click to use fast mode on this site: less memory, no video.".to_string()
+            "This page uses the system's web engine. Click to use fast mode on this site.".to_string()
         } else {
-            format!("Fast mode: less memory, no video. {blocked} ads and trackers blocked here. Click to use full mode on this site.")
+            format!("Fast mode, with the Blood engine. {blocked} ads and trackers blocked here. Click to use full mode on this site.")
         };
         if response.on_hover_text(hint).clicked() {
             self.todo.push(Do::Shortcut(Action::ToggleMode));

@@ -3,9 +3,7 @@ package com.bloodkite.browser.page
 import android.os.Bundle
 import android.view.View
 import com.bloodkite.browser.core.Engine
-
-/** Why a fast page can't stay in fast mode. */
-enum class SwitchReason { Password, Media, Crash }
+import com.bloodkite.browser.core.SwitchReason
 
 /** [NoHttps] is ours: the site only answers without encryption, and HTTPS-only mode is on. */
 enum class Failure { NotFound, Offline, Insecure, NoHttps, Other }

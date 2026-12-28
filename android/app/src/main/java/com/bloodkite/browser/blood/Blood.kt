@@ -31,14 +31,15 @@ class Blood(private val context: Context) {
     private val answers = HashMap<Int, (JSONObject?, String?) -> Unit>()
     private val sessions = HashMap<String, Listener>()
     private val program = File(context.applicationInfo.nativeLibraryDir, "libblood.so")
+    private val profiles = File(context.filesDir, "blood")
     private var run: Run? = null
     private var lastId = 0
 
     /** Popups and downloads, which belong to the browser and not to one page's session. */
     var onBrowserEvent: Listener = Listener { _, _ -> }
 
-    /** The whole engine is gone. Every fast page has to be opened again. */
-    var onExit: () -> Unit = {}
+    /** The whole engine is gone, because the app asked for it or by itself. Every fast page has to be opened again. */
+    var onExit: (asked: Boolean) -> Unit = {}
 
     /**
      * The engine is built for 64-bit Arm only. Other phones do without, and so do x86 emulators and Chromebooks that
@@ -56,7 +57,7 @@ class Blood(private val context: Context) {
         val script = "exec \"\$0\" \"\$@\" 3<&0 4>&1 >/dev/null </dev/null"
         val process = try {
             ProcessBuilder("/system/bin/sh", "-c", script, program.path, "--remote-debugging-pipe", "--no-startup-window",
-                "--process-per-page", "--proxy-server=${proxy.url}")
+                "--process-per-page", "--proxy-server=${proxy.url}", "--user-data-dir=${profile().path}")
                 .directory(context.filesDir).apply {
                     environment()["HOME"] = context.filesDir.path
                     environment()["XDG_CACHE_HOME"] = context.cacheDir.path
@@ -96,6 +97,15 @@ class Blood(private val context: Context) {
         }
     }
 
+    /** Where the engine keeps the cookies and storage of ordinary tabs. Each time they are forgotten a new folder begins. */
+    private fun profile(): File {
+        val all = profiles.listFiles().orEmpty().sortedBy { it.name }
+        all.dropLast(1).forEach { it.deleteRecursively() }
+        return all.lastOrNull() ?: newProfile()
+    }
+
+    private fun newProfile() = File(profiles, "${System.currentTimeMillis()}").apply { mkdirs() }
+
     /** Messages are JSON, each ended by a zero byte. */
     private fun read(from: Run) {
         val input = BufferedInputStream(from.process.inputStream, 1 shl 16)
@@ -117,18 +127,18 @@ class Blood(private val context: Context) {
             }
         }.onFailure { Log.w(TAG, "The engine's output ended", it) }
         val code = runCatching { from.process.destroy(); from.process.waitFor() }.getOrNull()
-        main.post { if (run === from) ended(code) }
+        main.post { if (run === from) ended(code, false) }
     }
 
-    private fun ended(code: Int?) {
-        Log.w(TAG, "The engine stopped with $code")
+    private fun ended(code: Int?, asked: Boolean) {
+        if (!asked) Log.w(TAG, "The engine stopped with $code")
         run?.proxy?.close()
         run = null
         sessions.clear()
         val waiting = answers.values.toList()
         answers.clear()
         waiting.forEach { it(null, "The engine stopped") }
-        onExit()
+        onExit(asked)
     }
 
     private fun receive(json: JSONObject) {
@@ -204,8 +214,18 @@ class Blood(private val context: Context) {
             File("/proc/$pid/statm").readText().split(' ')[1].toLong() * Os.sysconf(OsConstants._SC_PAGESIZE)
         }.getOrDefault(0)
 
+    /** Ends the engine and drops its cookies and storage. As it ends it may still write to the old folder, which goes for good at the next start. */
+    fun forget() {
+        val old = profiles.listFiles().orEmpty()
+        newProfile()
+        stop()
+        old.forEach { it.deleteRecursively() }
+    }
+
+    /** Pages opened from now on get a new engine, even while the old one is still ending. */
     fun stop() {
-        run?.process?.destroy()
+        run?.process?.destroy() ?: return
+        ended(null, true)
     }
 
     private companion object {

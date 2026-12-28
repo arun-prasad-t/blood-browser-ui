@@ -6,21 +6,6 @@
     const r = e.getBoundingClientRect();
     return r.width > 1 && r.height > 1 && getComputedStyle(e).visibility !== 'hidden';
   };
-  const players = 'video, audio[controls], iframe[src*="youtube.com/embed"], iframe[src*="youtube-nocookie.com/embed"], iframe[src*="player.vimeo.com"]';
-  const told = {};
-  const look = () => {
-    for (const [need, selector] of [['password', 'input[type=password]'], ['media', players]])
-      if (!told[need] && [...document.querySelectorAll(selector)].some(shown)) {
-        told[need] = true;
-        tell('needs', { need });
-      }
-  };
-  let due = 0;
-  const later = () => { due ||= setTimeout(() => { due = 0; look(); }, 300); };
-  document.addEventListener('DOMContentLoaded', () => {
-    look();
-    new MutationObserver(later).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['type', 'style', 'class', 'hidden', 'src'] });
-  });
   if (top) {
     let scroll = 0;
     addEventListener('scroll', () => { scroll ||= setTimeout(() => { scroll = 0; tell('scroll', { y: scrollY }); }, 250); }, { passive: true });
