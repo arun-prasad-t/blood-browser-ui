@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -32,6 +33,32 @@ internal object Http {
             status, connection.responseMessage?.ifEmpty { null } ?: "OK", out, body)
     }
 
+    /** What Mozilla's collection has at [url]. Off the main thread. */
+    fun get(url: String, limit: Int): ByteArray {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 20_000
+            connection.readTimeout = 60_000
+            val status = connection.responseCode
+            if (status == 429) throw IOException("Mozilla’s collection is busy. Try again in a minute.")
+            if (status != 200) throw IOException("Mozilla’s collection answered with error $status.")
+            return connection.inputStream.use { read(it, limit) }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun read(input: InputStream, limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16384)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) return out.toByteArray()
+            out.write(buffer, 0, n)
+            if (out.size() > limit) throw IOException("The answer is too long")
+        }
+    }
+
     /** Off the main thread. [ask] is the action `fetch`. */
     fun load(ask: JSONObject): JSONObject {
         val connection = URL(ask.getString("url")).openConnection() as? HttpURLConnection ?: throw IOException("Only web addresses can be fetched")
@@ -49,17 +76,7 @@ internal object Http {
                 connection.outputStream.use { out -> out.write(Base64.decode(it, Base64.DEFAULT)) }
             }
             val status = connection.responseCode
-            val body = (if (status >= 400) connection.errorStream else connection.inputStream)?.use { input ->
-                val out = ByteArrayOutputStream()
-                val buffer = ByteArray(16384)
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    out.write(buffer, 0, n)
-                    if (out.size() > LIMIT) throw IOException("The answer is too long")
-                }
-                out.toByteArray()
-            } ?: ByteArray(0)
+            val body = (if (status >= 400) connection.errorStream else connection.inputStream)?.use { read(it, LIMIT) } ?: ByteArray(0)
             val headers = JSONArray()
             for ((name, values) in connection.headerFields) {
                 if (name != null && name.lowercase() !in dropped) values.forEach { headers.put(JSONArray(listOf(name.lowercase(), it))) }

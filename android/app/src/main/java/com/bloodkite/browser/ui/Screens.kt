@@ -14,6 +14,7 @@ import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -26,6 +27,7 @@ import com.bloodkite.browser.R
 import com.bloodkite.browser.Tab
 import com.bloodkite.browser.addons.Addon
 import com.bloodkite.browser.addons.Channel
+import com.bloodkite.browser.addons.Collection
 import com.bloodkite.browser.core.Address
 import com.bloodkite.browser.core.Engine
 import com.bloodkite.browser.core.SearchEngine
@@ -478,9 +480,51 @@ class Screens(private val on: MainActivity, private val kit: Kit) {
         list.addView(kit.heading("Made by others").margins(top = 24, bottom = 8))
         others.forEach(::row)
         if (others.isEmpty()) list.addView(kit.text("None yet. Any developer can make one, in the same format as for Firefox and Chrome.", 15f, colors.quiet))
-        list.addView(kit.button("Add from a file", icon = R.drawable.ic_plus) { on.chooseAddon() }.margins(top = 16))
+        list.addView(kit.button("Find in Mozilla’s collection", main = true, icon = R.drawable.ic_search) { on.openScreen { collection() } }.margins(top = 16))
+        list.addView(kit.button("Add from a file", icon = R.drawable.ic_plus) { on.chooseAddon() }.margins(top = 10))
         list.addView(kit.button("How to make one") { on.closeOverlay(); on.openGuide() }.margins(top = 10))
         return screen("Extensions", scroll(list))
+    }
+
+    /** Mozilla's collection: the ones we tried, or what a search found. */
+    fun collection(): View {
+        val list = body()
+        val from = on.addons.collection
+        list.addView(kit.text("Thousands of extensions made for Firefox, straight from addons.mozilla.org. Some work here only in part. You’ll see what is missing before you add one.",
+            15f, colors.quiet).margins(top = 4, bottom = 16))
+        fun search() {
+            on.hideKeyboard()
+            from.search()
+        }
+        list.addView(kit.row(field("Search the collection", from.text) { from.text = it }.apply {
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { _, _, _ -> search(); true }
+        }.weight(1f), kit.iconButton(R.drawable.ic_search, "Search") { search() }).fill())
+        val found = from.found
+        if (found != null) list.addView(kit.button("Back to the short list") { from.back() }.margins(top = 10))
+        fun show(entries: List<Collection.Entry>) = entries.forEach { e ->
+            val end = when {
+                on.addons.list().any { it.id == e.id } -> kit.text("Added", 15f, colors.quiet)
+                from.isComing(e) -> kit.text("Loading", 15f, colors.quiet)
+                else -> kit.button("Add") { from.get(e) }.apply { contentDescription = "Add ${e.name}" }
+            }.apply { layoutParams = wrap() }
+            val more = listOfNotNull(if (e.entry == null) null else "%,d users".format(e.users) + if (e.missing.isEmpty()) "" else ". Works in part", e.summary.ifEmpty { null })
+            list.addView(kit.line())
+            list.addView(kit.item(null, e.name, more.joinToString("\n"), end, 72, e.page?.let { page -> { on.openOptions(page) } }))
+        }
+        when {
+            from.busy -> list.addView(kit.text("Searching", 15f, colors.quiet).margins(top = 24))
+            found == null -> {
+                list.addView(kit.text("We tried these, and they do their work.", 15f, weight = 600).margins(top = 24, bottom = 8))
+                show(from.tried)
+            }
+            else -> found.onSuccess {
+                if (it.isEmpty()) list.addView(kit.text("Nothing found.", 15f, colors.quiet).margins(top = 24))
+                else list.addView(kit.space(16))
+                show(it)
+            }.onFailure { list.addView(kit.text(it.message ?: "Mozilla’s collection can’t be reached.", 15f).margins(top = 24)) }
+        }
+        return screen("Mozilla’s collection", scroll(list))
     }
 
     /** One extension, with everything that can be changed about it. */

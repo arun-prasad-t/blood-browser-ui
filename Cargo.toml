@@ -4,7 +4,7 @@ members = ["crates/core", "crates/blood-engine", "crates/extensions", "crates/an
 
 [workspace.package]
 # The version of every app. Android takes its version code from it too.
-version = "0.1.12"
+version = "0.1.14"
 edition = "2021"
 publish = false
 

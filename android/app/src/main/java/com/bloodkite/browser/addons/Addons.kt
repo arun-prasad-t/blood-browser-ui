@@ -50,6 +50,7 @@ class Addons(private val context: Context, private val store: Store) {
     private val main = Handler(Looper.getMainLooper())
     private val network = Executors.newCachedThreadPool { Thread(it, "addon-fetch").apply { isDaemon = true } }
     private val library = Library(store)
+    val collection = Collection(this, network, context.cacheDir)
 
     /** 0 if extensions can't run here at all. */
     private val at: Long = runCatching {
@@ -95,7 +96,7 @@ class Addons(private val context: Context, private val store: Store) {
         runCatching { ask(what, *args) }.onFailure { Log.w(TAG, "$what: ${it.message}") }.getOrNull()
 
     /** The same, but throws what went wrong. */
-    private fun ask(what: String, vararg args: Pair<String, Any?>): Any? {
+    internal fun ask(what: String, vararg args: Pair<String, Any?>): Any? {
         if (at == 0L) return null
         if (stale && what != "tabs") app?.let {
             stale = false
@@ -175,8 +176,8 @@ class Addons(private val context: Context, private val store: Store) {
     fun press(addon: Addon) = call("press", "addon" to addon.uuid)
     fun pressMenu(addon: Addon, item: Addon.Item) = call("pressMenu", "addon" to addon.uuid, "id" to item.id)
 
-    /** Reads a packed extension. Nothing of it runs before [decide]. */
-    fun offer(file: File): Offer = (ask("offer", "path" to file.path) as? JSONObject ?: error("Extensions can’t run on this phone."))
+    /** Reads a packed extension, which can be [entry] of Mozilla's collection. Nothing of it runs before [decide]. */
+    fun offer(file: File, entry: JSONObject? = null): Offer = (ask("offer", "path" to file.path, "entry" to entry) as? JSONObject ?: error("Extensions can’t run on this phone."))
         .let { Offer(it.getLong("number"), it.getJSONObject("offer")) }
 
     fun decide(offer: Offer, yes: Boolean) = ask("decide", "number" to offer.number, "yes" to yes)

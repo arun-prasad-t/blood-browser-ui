@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "blood-engine"
-version = "0.1.12"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "bloodkite-android"
-version = "0.1.12"
+version = "0.1.14"
 dependencies = [
  "extensions",
  "jni 0.21.1",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "bloodkite-core"
-version = "0.1.12"
+version = "0.1.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.12"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "extensions"
-version = "0.1.12"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "regex-lite",
