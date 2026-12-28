@@ -44,6 +44,7 @@ pub struct Said {
 pub type Hear = Rc<dyn Fn(Said)>;
 
 /// Everything a new view needs before it loads its first page.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Plan {
     pub tab: Option<u64>,
     /// The add-on whose own page this is, and which part of it.

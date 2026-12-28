@@ -88,6 +88,11 @@ pub fn start(plan: Plan, view: &WebView, url: &str) {
     let _ = view.load_url(url);
 }
 
+/// This engine isn't behind DevTools.
+pub fn door(_: &WebView) -> Option<Box<dyn Fn(&str, serde_json::Value)>> {
+    None
+}
+
 /// Runs a script in the main frame of the current page.
 pub fn run(view: &WebView, world: Option<&str>, script: &str) {
     let Some(main) = MainThreadMarker::new() else { return };

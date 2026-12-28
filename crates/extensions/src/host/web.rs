@@ -414,7 +414,11 @@ impl Host {
             }
             "Page.frameNavigated" => {
                 let f = &p["frame"];
-                let (name, parent) = (text(&f["id"]), text(&f["parentId"]));
+                let (name, mut parent) = (text(&f["id"]), text(&f["parentId"]));
+                // A frame in a process of its own may not know where it is.
+                if parent == "?" {
+                    parent = net.frames.get(&name).map_or_else(|| net.main.clone(), |f| f.0.clone());
+                }
                 if parent.is_empty() {
                     net.main = name.clone();
                     net.frames.clear();
