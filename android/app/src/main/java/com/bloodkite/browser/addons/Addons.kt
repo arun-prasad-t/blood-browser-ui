@@ -6,7 +6,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.util.Log
+import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -18,12 +20,14 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Extensions: ours, and those of other developers. What they may do and what they are told is decided in Rust
  * ([Native]); this carries messages between it and the pages, and shows or runs the extensions' own pages.
- * Used on the main thread, except for [serve] and [blocks].
+ * Used on the main thread, except for [serve], [blocks] and [judge].
  */
 class Addons(private val context: Context, private val store: Store) {
     /** What only the browser's window can do. */
@@ -46,6 +50,7 @@ class Addons(private val context: Context, private val store: Store) {
     private val main = Handler(Looper.getMainLooper())
     private val network = Executors.newCachedThreadPool { Thread(it, "addon-fetch").apply { isDaemon = true } }
     private val library = Library(store)
+    val collection = Collection(this, network, context.cacheDir)
 
     /** 0 if extensions can't run here at all. */
     private val at: Long = runCatching {
@@ -56,6 +61,13 @@ class Addons(private val context: Context, private val store: Store) {
     private var lastAnswer = 0L
     private val backgrounds = HashMap<String, WebView>()
     private val setups = HashMap<Boolean, Setup>()
+
+    /** How pages in the Blood engine get commands, by tab. Requests wait for them, so they are sent at once. */
+    private val doors = HashMap<Long, (String, JSONObject) -> Unit>()
+    private val verdicts = HashMap<Long, (JSONObject) -> Unit>()
+
+    /** An extension wants to see what pages load. Read for every request of every page. */
+    @Volatile private var watching = false
 
     /** The tabs changed since the Rust side last heard of them. */
     private var stale = true
@@ -84,7 +96,7 @@ class Addons(private val context: Context, private val store: Store) {
         runCatching { ask(what, *args) }.onFailure { Log.w(TAG, "$what: ${it.message}") }.getOrNull()
 
     /** The same, but throws what went wrong. */
-    private fun ask(what: String, vararg args: Pair<String, Any?>): Any? {
+    internal fun ask(what: String, vararg args: Pair<String, Any?>): Any? {
         if (at == 0L) return null
         if (stale && what != "tabs") app?.let {
             stale = false
@@ -95,9 +107,15 @@ class Addons(private val context: Context, private val store: Store) {
         known = null
         val actions = answer.getJSONArray("actions").objects()
         for (action in actions) {
-            if (action.getString("do") == "reply") answers.remove(action.getLong("reply"))?.invoke(action.getString("text"))
-            // Later, since whoever called may be in the middle of something.
-            else main.post { perform(action) }
+            when (action.getString("do")) {
+                "reply" -> answers.remove(action.getLong("reply"))?.invoke(action.getString("text"))
+                "devTools" -> doors[action.getLong("tab")]?.invoke(action.getString("method"), action.getJSONObject("params"))
+                "verdict" -> verdicts.remove(action.getLong("reply"))?.invoke(action.getJSONObject("verdict"))
+                "watch" -> watching = action.getBoolean("on")
+                "blocked" -> Unit
+                // Later, since whoever called may be in the middle of something.
+                else -> main.post { perform(action) }
+            }
         }
         if (what != "tick") soon(100)
         answer.text("x")?.let { throw IllegalStateException(it) }
@@ -158,8 +176,8 @@ class Addons(private val context: Context, private val store: Store) {
     fun press(addon: Addon) = call("press", "addon" to addon.uuid)
     fun pressMenu(addon: Addon, item: Addon.Item) = call("pressMenu", "addon" to addon.uuid, "id" to item.id)
 
-    /** Reads a packed extension. Nothing of it runs before [decide]. */
-    fun offer(file: File): Offer = (ask("offer", "path" to file.path) as? JSONObject ?: error("Extensions can’t run on this phone."))
+    /** Reads a packed extension, which can be [entry] of Mozilla's collection. Nothing of it runs before [decide]. */
+    fun offer(file: File, entry: JSONObject? = null): Offer = (ask("offer", "path" to file.path, "entry" to entry) as? JSONObject ?: error("Extensions can’t run on this phone."))
         .let { Offer(it.getLong("number"), it.getJSONObject("offer")) }
 
     fun decide(offer: Offer, yes: Boolean) = ask("decide", "number" to offer.number, "yes" to yes)
@@ -187,15 +205,64 @@ class Addons(private val context: Context, private val store: Store) {
 
     fun blocks(url: String, page: String, private: Boolean): Boolean = at != 0L && Native.blocks(at, url, page, private)
 
-    /** A script said [text]. [respond] gets the answer, now or later. */
-    fun hear(addon: String, kind: String, tab: Long?, text: String, respond: (String) -> Unit) {
+    /** A page in the Blood engine is there and has loaded nothing yet. Extensions send it commands through [door]. */
+    fun openFast(tab: Long, private: Boolean, door: (String, JSONObject) -> Unit) {
+        doors[tab] = door
+        val first = call("devtoolsOpen", "tab" to tab, "private" to private) as? JSONArray ?: return
+        for (i in 0 until first.length()) door(first.getJSONArray(i).getString(0), first.getJSONArray(i).getJSONObject(1))
+    }
+
+    /** The engine of such a page said something that extensions may want to know. */
+    fun devtools(tab: Long, method: String, params: JSONObject) = call("devtools", "tab" to tab, "method" to method, "params" to params)
+
+    /**
+     * What a page in Android's own engine gets for [request], if extensions have a say in it, or null to let it load.
+     * [page] is the page's address, and [move] takes the whole page elsewhere. Waits, so never call this on the main thread.
+     */
+    fun judge(tab: Long, private: Boolean, page: String, request: WebResourceRequest, move: (String) -> Unit): WebResourceResponse? {
+        if (!watching) return null
+        val said = ArrayBlockingQueue<JSONObject>(1)
+        val url = request.url.toString()
+        main.post {
+            val reply = ++lastAnswer
+            verdicts[reply] = { said.offer(it) }
+            val headers = JSONArray(request.requestHeaders.orEmpty().map { (name, value) -> JSONArray(listOf(name, value)) })
+            call("request", "tab" to tab, "private" to private, "page" to page, "url" to url, "method" to request.method, "headers" to headers,
+                "main" to request.isForMainFrame, "reply" to reply)
+        }
+        val verdict = said.poll(PATIENCE, TimeUnit.SECONDS) ?: return null
+        return when (verdict.getString("is")) {
+            "cancel" -> blocked()
+            "instead" -> WebResourceResponse(verdict.getString("mime").substringBefore(';'), "utf-8", 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"),
+                ByteArrayInputStream(Base64.decode(verdict.getString("body"), Base64.DEFAULT)))
+            "redirect" -> {
+                val to = verdict.getString("url")
+                // This engine takes no answer that leads elsewhere, so a page starts anew and the rest is loaded here.
+                if (request.isForMainFrame) {
+                    main.post { move(to) }
+                    WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                } else if (request.method != "GET") null
+                else runCatching { Http.open(to, request.requestHeaders.orEmpty(), if (private) null else CookieManager.getInstance().getCookie(to)) }.getOrNull()
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * A script said [text]. [respond] gets the answer, now or later. [context] is where the script runs, if the engine
+     * has a number for that.
+     */
+    fun hear(addon: String, kind: String, tab: Long?, text: String, context: Int?, respond: (String) -> Unit) {
         val reply = ++lastAnswer
         answers[reply] = respond
-        call("message", "addon" to addon, "kind" to kind, "tab" to tab, "text" to text, "reply" to reply)
+        call("message", "addon" to addon, "kind" to kind, "tab" to tab, "text" to text, "context" to context, "reply" to reply)
     }
 
     /** The page of a tab is gone, with everything that ran in it. */
-    fun pageGone(tab: Long) = call("tabGone", "tab" to tab)
+    fun pageGone(tab: Long) {
+        doors.remove(tab)
+        call("tabGone", "tab" to tab)
+    }
 
     fun popupGone(addon: String) = call("popupGone", "addon" to addon)
 
@@ -240,7 +307,7 @@ class Addons(private val context: Context, private val store: Store) {
                 return true
             }
         }
-        Channel.own(view, addon) { text, respond -> hear(addon, kind, null, text, respond) }
+        Channel.own(view, addon) { text, respond -> hear(addon, kind, null, text, null, respond) }
         return view
     }
 
@@ -252,6 +319,9 @@ class Addons(private val context: Context, private val store: Store) {
     companion object {
         private const val TAG = "Addons"
         private const val HOST = "moz-extension."
+
+        /** Seconds that a request waits. The Rust side gives up a little sooner, unless this side is stuck. */
+        private const val PATIENCE = 12L
         private const val AD_BLOCKER = "ad-blocker@bloodkite"
 
         /** The engine only has all its features on secure pages, so extensions get addresses that look like it. */

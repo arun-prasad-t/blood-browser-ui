@@ -183,7 +183,7 @@ pub fn open(window: &impl HasWindowHandle, context: &mut WebContext, events: &Ev
     }
     let view = builder.build_as_child(window)?;
     setup.addons.block(&view, private, setup.url);
-    setup.addons.plan(tab, setup.own, private).start(&view, setup.url);
+    setup.addons.plan(&view, tab, setup.own, private).start(&view, setup.url);
     Ok(view)
 }
 

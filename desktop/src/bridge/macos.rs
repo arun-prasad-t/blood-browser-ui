@@ -42,7 +42,7 @@ define_class!(
                 let text = NSString::from_str(text);
                 answer.call((Retained::as_ptr(&text) as *mut AnyObject, std::ptr::null_mut()));
             });
-            hear(Said { addon: addon.clone(), kind: *kind, tab: *tab, text, respond });
+            hear(Said { addon: addon.clone(), kind: *kind, tab: *tab, text, context: None, respond });
         }
     }
 );
@@ -53,7 +53,7 @@ fn world_named(name: &str, main: MainThreadMarker) -> Retained<WKContentWorld> {
 }
 
 pub fn start(plan: Plan, view: &WebView, url: &str) {
-    let Plan { tab, own, worlds, scripts, hear } = plan;
+    let Plan { tab, own, worlds, scripts, hear, .. } = plan;
     let Some(main) = MainThreadMarker::new() else { return };
     let manager = view.manager();
     let listen = |addon: &str, kind, world: &WKContentWorld| {
@@ -86,6 +86,11 @@ pub fn start(plan: Plan, view: &WebView, url: &str) {
         }
     }
     let _ = view.load_url(url);
+}
+
+/// This engine isn't behind DevTools.
+pub fn door(_: &WebView) -> Option<Box<dyn Fn(&str, serde_json::Value)>> {
+    None
 }
 
 /// Runs a script in the main frame of the current page.

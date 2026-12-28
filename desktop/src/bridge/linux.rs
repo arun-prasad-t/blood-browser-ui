@@ -68,7 +68,7 @@ fn listen(manager: &UserContentManager, addon: &str, world: Option<&str>, handle
 }
 
 pub fn start(plan: Plan, view: &WebView, url: &str) {
-    let Plan { tab, own, worlds, scripts, hear } = plan;
+    let Plan { tab, own, worlds, scripts, hear, .. } = plan;
     if std::env::var_os("ADDON_LOG").is_some() {
         if let Some(settings) = WebViewExt::settings(&view.webview()) {
             settings.set_enable_write_console_messages_to_stdout(true);
@@ -77,7 +77,7 @@ pub fn start(plan: Plan, view: &WebView, url: &str) {
     if let Some(manager) = view.webview().user_content_manager() {
         let speak = |addon: &str, kind| -> Handler {
             let (addon, hear) = (addon.to_string(), Rc::clone(&hear));
-            Box::new(move |text, respond| hear(Said { addon: addon.clone(), kind, tab, text, respond: Box::new(move |t| respond.respond(t)) }))
+            Box::new(move |text, respond| hear(Said { addon: addon.clone(), kind, tab, text, context: None, respond: Box::new(move |t| respond.respond(t)) }))
         };
         if let Some((addon, kind)) = &own {
             listen(&manager, addon, None, speak(addon, *kind));
@@ -95,6 +95,11 @@ pub fn start(plan: Plan, view: &WebView, url: &str) {
         }
     }
     let _ = view.load_url(url);
+}
+
+/// This engine isn't behind DevTools.
+pub fn door(_: &WebView) -> Option<Box<dyn Fn(&str, serde_json::Value)>> {
+    None
 }
 
 /// Runs a script in the main frame of the current page.

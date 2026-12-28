@@ -34,6 +34,8 @@ pub enum Event {
     Blocked { page: PageId },
     /// A script called one of the functions in [`Setup::bindings`].
     Said { page: PageId, binding: String, context: i64, text: String },
+    /// Something for those who sent [`Setup::commands`].
+    DevTools { page: PageId, method: String, params: serde_json::Value },
     Download(Download),
     /// This page's process died.
     Crashed { page: PageId },

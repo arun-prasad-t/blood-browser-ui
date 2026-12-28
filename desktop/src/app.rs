@@ -308,7 +308,7 @@ impl App {
             }
             self.unmatched.retain(|p| *p != page);
         }
-        self.addons.with(|h| h.tab_gone(self.tabs[index].id));
+        self.addons.tab_gone(self.tabs[index].id);
         let tab = &mut self.tabs[index];
         tab.view = View::None;
         tab.leaving = None;
@@ -779,6 +779,11 @@ impl App {
                         self.addons.hear_fast(id, fast.engine.remote(), page, context, &binding, &text);
                     }
                 }
+                Event::DevTools { page, method, params } => {
+                    if let Some(id) = self.by_page(page).map(|t| t.id) {
+                        self.addons.devtools(id, &method, &params);
+                    }
+                }
                 Event::Blocked { page } => {
                     if let Some(tab) = self.by_page(page) {
                         tab.blocked += 1;
@@ -1069,7 +1074,14 @@ impl App {
     fn run_addon(&mut self, action: extensions::Action, frame: &eframe::Frame) {
         use extensions::Action as Act;
         match action {
-            Act::Reply { .. } => {}
+            // Those that can't wait were dealt with when they came up.
+            Act::Reply { .. } | Act::DevTools { .. } | Act::Verdict { .. } | Act::Watch { .. } => {}
+            Act::Blocked { tab } => {
+                // Fast mode counts by itself.
+                if let Some(t) = self.index(tab).map(|i| &mut self.tabs[i]).filter(|t| t.full().is_some()) {
+                    t.blocked += 1;
+                }
+            }
             Act::StartBackground { addon, url } => self.addons.start_background(frame, &mut self.context, addon, &url),
             Act::StopBackground { addon } => self.addons.stop_background(&addon),
             Act::ScriptsChanged => {
@@ -1416,7 +1428,8 @@ impl App {
         if tab.engine == EngineKind::Fast {
             let fast = self.fast.as_ref().expect("started");
             let size = fast_size(self.area, scale, tab.zoom);
-            let page = fast.engine.open(self.addons.setup(&tab.url, tab.private, size));
+            let page = fast.engine.open(self.addons.setup(tab.id, &tab.url, tab.private, size));
+            self.addons.opened_fast(tab.id, fast.engine.remote(), page);
             tab.view = View::Fast { page, visible: true, size, scripts_age: self.addons.scripts_age };
             tab.rules = Some((self.addons.rules_age, site_of(&tab.url).unwrap_or_default()));
             return;

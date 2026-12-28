@@ -49,6 +49,46 @@
     get size() { return this.#list.size; }
   }
   const on = (name) => new Listeners(name);
+
+  // Requests of pages. The app checks each listener's filter, and calls it by its number.
+  const requests = new Map();
+  let nextRequest = 0;
+  class Requests {
+    #keys = new Map();
+    constructor(name) { this.name = name; }
+    addListener(run, filter, extra) {
+      if (typeof run !== 'function') throw new TypeError('A listener must be a function');
+      this.removeListener(run);
+      const key = ++nextRequest;
+      this.#keys.set(run, key);
+      requests.set(key, run);
+      quiet(call('webRequest.listen', this.name, key, filter ?? {}, extra ?? []));
+    }
+    removeListener(run) {
+      const key = this.#keys.get(run);
+      if (!key) return;
+      this.#keys.delete(run);
+      requests.delete(key);
+      quiet(call('webRequest.unlisten', this.name, key));
+    }
+    hasListener(run) { return this.#keys.has(run); }
+    hasListeners() { return this.#keys.size > 0; }
+  }
+  const request = async ({ ask, listeners, details }) => {
+    for (const part of details.requestBody?.raw ?? []) {
+      part.bytes = Uint8Array.from(atob(part.base64), (c) => c.charCodeAt(0)).buffer;
+      delete part.base64;
+    }
+    const said = listeners.map(([key, blocks]) => {
+      try {
+        const result = requests.get(key)?.(details);
+        return blocks ? result : null;
+      } catch (error) { console.error(error); return null; }
+    });
+    if (ask === null) return;
+    const results = said.some((r) => typeof r?.then === 'function') ? await Promise.all(said.map((r) => Promise.resolve(r).catch(() => null))) : said;
+    await call('webRequest.answer', ask, results.filter((r) => r && typeof r === 'object'));
+  };
   /** An event that exists but never happens here. */
   const never = () => new Listeners();
 
@@ -117,6 +157,9 @@
   const storageEvents = {};
   const receive = (push) => {
     switch (push.k) {
+      case 'request':
+        quiet(request(push));
+        break;
       case 'event':
         if (push.name === 'storage.onChanged') {
           const [changes, area] = push.args;
@@ -332,6 +375,34 @@
         onErrorOccurred: never(), onCreatedNavigationTarget: never(), onReferenceFragmentUpdated: never(), onHistoryStateUpdated: on('webNavigation.onHistoryStateUpdated'), onTabReplaced: never(),
       };
     }
+    // Settings that this browser has no switch for. They can be read, and say that they can't be changed.
+    if (allowed.has('privacy')) {
+      const fixed = (value) => ({ get: both(() => ({ value, levelOfControl: 'not_controllable' })), set: both(() => false), clear: both(() => false), onChange: never() });
+      const all = (values) => Object.fromEntries(Object.entries(values).map(([name, value]) => [name, fixed(value)]));
+      browser.privacy = {
+        network: all({ networkPredictionEnabled: true, peerConnectionEnabled: true, webRTCIPHandlingPolicy: 'default', globalPrivacyControl: false, httpsOnlyMode: 'never', tlsVersionRestriction: {} }),
+        services: all({ passwordSavingEnabled: false }),
+        websites: all({ thirdPartyCookiesAllowed: true, hyperlinkAuditingEnabled: true, referrersEnabled: true, resistFingerprinting: false, firstPartyIsolate: false, trackingProtectionMode: 'never', cookieConfig: { behavior: 'allow_all', nonPersistentCookies: false } }),
+      };
+    }
+    if (allowed.has('cookies')) {
+      const no = both(() => { throw new Error("Cookies can't be read or changed in this browser"); });
+      browser.cookies = { get: both(() => null), getAll: both(() => []), set: no, remove: both(() => null), getAllCookieStores: both(() => [{ id: 'firefox-default', incognito: false, tabIds: [] }]), onChanged: never(), SameSiteStatus: { NO_RESTRICTION: 'no_restriction', LAX: 'lax', STRICT: 'strict' }, OnChangedCause: {} };
+    }
+    if (allowed.has('contextualIdentities')) {
+      const no = both(() => { throw new Error('Containers are not available in this browser'); });
+      browser.contextualIdentities = { query: no, get: no, create: no, update: no, remove: no, onCreated: never(), onRemoved: never(), onUpdated: never() };
+    }
+    if (allowed.has('proxy')) {
+      const setting = { get: both(() => ({ value: { proxyType: 'system' }, levelOfControl: 'not_controllable' })), set: both(() => false), clear: both(() => false), onChange: never() };
+      browser.proxy = { settings: setting, onRequest: never(), onError: never() };
+    }
+    if (allowed.has('dns')) browser.dns = { resolve: both(() => { throw new Error('Names can\'t be looked up in this browser'); }) };
+    browser.management = {
+      getSelf: both(() => ({ id: config.id, name: manifest.name, version: manifest.version, description: manifest.description ?? '', type: 'extension', enabled: true, installType: 'normal', mayDisable: true, permissions: manifest.permissions ?? [], hostPermissions: manifest.host_permissions ?? [], optionsUrl: '', icons: [] })),
+      getAll: both(() => []),
+      onEnabled: never(), onDisabled: never(), onInstalled: never(), onUninstalled: never(),
+    };
     if (allowed.has('history')) browser.history = { ...remote('history', ['search', 'addUrl', 'deleteUrl', 'getVisits']), onVisited: never(), onVisitRemoved: never(), onTitleChanged: never() };
     if (allowed.has('bookmarks')) browser.bookmarks = { ...remote('bookmarks', ['search', 'getTree', 'get', 'getChildren', 'getRecent', 'create', 'remove']), onCreated: never(), onRemoved: never(), onChanged: never(), onMoved: never() };
     if (allowed.has('downloads')) browser.downloads = { download: both((details) => call('downloads.download', details)), onCreated: never(), onChanged: never(), onErased: never() };
@@ -342,9 +413,24 @@
       };
     }
     if (allowed.has('webRequest')) {
-      const names = ['onBeforeRequest', 'onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived', 'onAuthRequired', 'onResponseStarted', 'onBeforeRedirect', 'onCompleted', 'onErrorOccurred'];
-      const options = () => ({ BLOCKING: 'blocking', REQUESTHEADERS: 'requestHeaders', RESPONSEHEADERS: 'responseHeaders', REQUESTBODY: 'requestBody' });
-      browser.webRequest = { ...Object.fromEntries(names.map((n) => [n, never()])), handlerBehaviorChanged: both(() => {}), MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20, ResourceType: {}, OnBeforeRequestOptions: options(), OnBeforeSendHeadersOptions: options(), OnHeadersReceivedOptions: options() };
+      const names = ['onBeforeRequest', 'onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived', 'onResponseStarted', 'onBeforeRedirect', 'onCompleted', 'onErrorOccurred'];
+      const types = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object', 'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'beacon', 'web_manifest', 'other'];
+      const list = (...values) => Object.fromEntries(values.map((v) => [v.toUpperCase(), v]));
+      browser.webRequest = {
+        ...Object.fromEntries(names.map((n) => [n, kind === 'background' ? new Requests(n) : never()])),
+        onAuthRequired: never(),
+        handlerBehaviorChanged: both(() => {}),
+        getSecurityInfo: both(() => ({ state: 'broken' })),
+        MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20,
+        ResourceType: list(...types),
+        OnBeforeRequestOptions: list('blocking', 'requestBody'),
+        OnBeforeSendHeadersOptions: list('requestHeaders', 'blocking'),
+        OnSendHeadersOptions: list('requestHeaders'),
+        OnHeadersReceivedOptions: list('blocking', 'responseHeaders'),
+        OnResponseStartedOptions: list('responseHeaders'),
+        OnBeforeRedirectOptions: list('responseHeaders'),
+        OnCompletedOptions: list('responseHeaders'),
+      };
     }
 
     // Requests to other sites go through the app, which checks them against the add-on's permissions.
@@ -436,6 +522,9 @@
       }
     };
     self.close = () => quiet(call('closeSelf'));
+    // WebKit has none of these.
+    self.requestIdleCallback ??= (run) => setTimeout(() => run({ didTimeout: false, timeRemaining: () => 10 }), 1);
+    self.cancelIdleCallback ??= (id) => clearTimeout(id);
     // Links in add-on pages lead to ordinary tabs.
     addEventListener('click', (e) => {
       const link = e.target?.closest?.('a[href]');
